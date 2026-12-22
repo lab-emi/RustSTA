@@ -14,8 +14,6 @@ exclude_docs: |
   /_tools/
   /brand/requirements.txt
 strict: true
-hooks:
-  - _tools/site_hooks.py
 theme:
   name: material
   language: en
