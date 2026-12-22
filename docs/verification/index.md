@@ -54,7 +54,7 @@ checks and rise/fall transitions.
 
 This documentation release claims no general RustSTA-vs-OpenSTA speedup and no
 sign-off equivalence. Head-to-heads on Apple M6 (same host) are published
-with their scope; see [the published same-host benchmarks](../guide/performance.md#same-host-apple-m6-multi-corner-signoff-12t-0-gpu). A missing reference executable is `unverified`.
+with their scope; see [the published same-host benchmarks](../guide/performance.md#december-multi-corner-timing). A missing reference executable is `unverified`.
 For performance comparisons, report complete command wall time and peak RSS
 beside timing agreement; see [measurement guidance](../guide/performance.md).
 

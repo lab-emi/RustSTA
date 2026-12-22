@@ -6,7 +6,7 @@
 RustSTA defaults to `--device auto` (honoring `$RUSTEDA_DEVICE`), backed by the
 `rusteda-compute` task- and hardware-aware scheduler. Whenever neither Apple Metal
 nor NVIDIA CUDA is compiled or available — or when graph-upload overhead exceeds
-propagation savings — `--device auto` safely executes on the deterministic pure-Rust
+propagation savings — `--device auto` safely executes on the deterministic Rust
 CPU `f64` backend.
 
 | Option | Values | Default |

@@ -22,7 +22,7 @@ when you invoke Cargo in the checkout. `rusteda` manages the disk workspace;
 `ruststa` performs timing analysis and reads timing results.
 
 `ruststa` defaults to `--device auto` (honoring `$RUSTEDA_DEVICE`) and always
-falls back safely to pure-Rust CPU execution when no GPU runtime is compiled or
+falls back safely to Rust CPU execution when no GPU runtime is compiled or
 present. No Python, GPU driver, CUDA toolkit, resident process, or GUI is required.
 Python is only used to author the documentation and brand assets.
 

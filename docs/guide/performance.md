@@ -7,21 +7,23 @@ RustSTA separates timing propagation from mapped result queries. Measure the
 workflow you actually need: input import, graph lowering, analysis, persistence,
 and any host/device synchronization all contribute to elapsed time.
 
-All published RustSTA benchmark numbers are measured **strictly on Apple M6**
+The December comparison used **Apple M6**
 (`12` logical cores, `32 GiB` UMA, `macOS 27.3 arm64`, pinned LLVM `rustc 1.100.0`)
 against native Apple Silicon `arm64` **OpenSTA 3.2.0** (`12` threads). Earlier
 4-vCPU Linux Xeon snapshots have been retired so all published metrics come from
 a single fair same-host comparison.
 
-**GPU disclosure**: All single-pass signoff STA, 3-corner E2E flow runs, power,
+**GPU disclosure**: All single-pass STA, 3-corner E2E flow runs, power,
 and incremental resizer loops execute **100% on CPU (`0% GPU`)** under `--device auto`.
 Avoid treating the resident Metal GPU propagation kernel (`722k` nodes / `1M` arcs,
 `8.1 ms` DF64 / `5.6 ms` F32 kernel vs `9.2 ms` 12T CPU; one-shot totals `48.3 / 43.3 ms`
 vs `39.6 ms` CPU) as end-to-end single-pass STA wall time.
 
-## Same-Host Apple M6 Multi-Corner Signoff (12T, 0% GPU)
+## December multi-corner timing
 
-Head-to-head 3-corner (`SS` + `TT` + `FF`) post-route signoff STA on identical
+Electrical limit coverage was partial. Check the [historical scope](https://lab-emi.github.io/RustEDA/errata/) before using the three-corner runtime figures.
+
+Head-to-head 3-corner (`SS` + `TT` + `FF`) post-route STA on identical
 voltage corners (measured 2026-12-22) from the
 [Apple M6 Same-Host Multi-Design Benchmark](https://lab-emi.github.io/RustEDA/benchmarks/multi-design/):
 

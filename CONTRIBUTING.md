@@ -14,7 +14,7 @@ file is the tracked statement of the rules.
 The rules are numbered so that sources, specifications and reviews can cite them, for example as
 Rule 7.1.
 
-### Rule 1: Clean room and independent core
+### Rule 1: Source boundaries and core dependencies
 
 1. Never copy or translate source code under the GPL or another restrictive license, and never
    study the internals of a program whose license does not allow it. Algorithms from the
@@ -64,7 +64,7 @@ The file-based commands of the current engine (`ruststa sta`, `ruststa check sta
 
 ### Rule 5: CPU first, then native GPU backends
 
-1. Every task of `rusteda-compute` first has a deterministic pure-Rust CPU backend. The CPU
+1. Every task of `rusteda-compute` first has a deterministic Rust CPU backend. The CPU
    backend is authoritative (timing runs on it in `f64`) and it is the default backend.
 2. GPU backends are native: CUDA C kernels compiled at run time on Linux, and Metal on macOS as a
    roadmap item. Only `rusteda-compute` uses GPU runtime crates (`cudarc`, later the Metal
