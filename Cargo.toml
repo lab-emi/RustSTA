@@ -12,11 +12,11 @@ authors = ["RustSTA contributors"]
 repository = "https://github.com/lab-emi/RustSTA"
 
 [workspace.dependencies]
-rusteda-core = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "c984e26d40d5d1454f9704842bc3f93453384760" }
-rusteda-workspace = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "c984e26d40d5d1454f9704842bc3f93453384760" }
-rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "c984e26d40d5d1454f9704842bc3f93453384760" }
-rusteda-formats = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "c984e26d40d5d1454f9704842bc3f93453384760" }
-rusteda-cli-shared = { package = "rusteda-cli-common", git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "c984e26d40d5d1454f9704842bc3f93453384760" }
+rusteda-core = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "66f2a72f422b8f8d5ed8f8e33e73bf9a2988b77e" }
+rusteda-workspace = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "66f2a72f422b8f8d5ed8f8e33e73bf9a2988b77e" }
+rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "66f2a72f422b8f8d5ed8f8e33e73bf9a2988b77e" }
+rusteda-formats = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "66f2a72f422b8f8d5ed8f8e33e73bf9a2988b77e" }
+rusteda-cli-shared = { package = "rusteda-cli-common", git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "66f2a72f422b8f8d5ed8f8e33e73bf9a2988b77e" }
 ruststa = { path = "crates/engines/ruststa" }
 ruststa-check = { path = "crates/verify/ruststa-check" }
 ruststa-fixtures = { path = "crates/verify/ruststa-fixtures" }
