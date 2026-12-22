@@ -9,7 +9,9 @@ Read Liberty and SDC, apply parasitics and inspect timing paths. Check constrain
 
 ## Scope
 
-A timing report can have positive slack and still have `drv_status=partial`. Check how many endpoints are unconstrained, which pins lack limits and whether any checks were unevaluated. Keep these fields when comparing design revisions.
+<!-- facts:RustSTA -->
+All 24 retained timing reports across the two December implementation batches have `drv_status=partial`. Examine unconstrained endpoints, missing limits and unevaluated checks before using the reported slack.
+<!-- /facts:RustSTA -->
 
 ## Read the guides
 
