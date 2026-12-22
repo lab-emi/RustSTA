@@ -55,6 +55,22 @@ All measurements come from live same-host Apple M6 (`12` cores, `32 GiB` UMA, `m
 
 ## Quick Start
 
+With the two local binaries on your PATH, start a fresh workspace.
+
+```console
+$ rusteda init -w ./ws
+$ ruststa run --help
+```
+
+To download the pinned inputs and check the PDK fixtures, run from the RustSTA checkout with network access.
+
+```console,lab
+$ cargo xtask pdk fetch
+$ cargo xtask verify pdk --profile pr --require
+```
+
+For your own design, substitute your file names in this template.
+
 ```sh
 # Build the CLIs (or via superproject: ./dev build RustSTA --release)
 cargo build --locked --release -p rusteda-cli -p ruststa-cli

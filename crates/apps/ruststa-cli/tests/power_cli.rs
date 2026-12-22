@@ -12,7 +12,7 @@ use rusteda_workspace::{Invocation, JsonMap, Upstream, Workspace};
 use ruststa::engine::power::{PowerLimits, rbin};
 use serde_json::Value;
 
-const LIB: &str = include_str!("../../../../verification/fixtures/power/tiny.lib");
+const LIB: &str = include_str!("../../../../verification/fixtures/synthetic/power/tiny.lib");
 const VERILOG: &str = r"
 module top(input clk, a, output y);
 wire q;

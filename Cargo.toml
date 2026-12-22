@@ -12,11 +12,11 @@ authors = ["RustSTA contributors"]
 repository = "https://github.com/lab-emi/RustSTA"
 
 [workspace.dependencies]
-rusteda-core = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "dffaf80568224453190cf0b348cde9786b86f989" }
-rusteda-workspace = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "dffaf80568224453190cf0b348cde9786b86f989" }
-rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "dffaf80568224453190cf0b348cde9786b86f989" }
-rusteda-formats = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "dffaf80568224453190cf0b348cde9786b86f989" }
-rusteda-cli-shared = { package = "rusteda-cli-common", git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "dffaf80568224453190cf0b348cde9786b86f989" }
+rusteda-core = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "9ec6d02b3e89e9ff059f77204241bd647f704902" }
+rusteda-workspace = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "9ec6d02b3e89e9ff059f77204241bd647f704902" }
+rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "9ec6d02b3e89e9ff059f77204241bd647f704902" }
+rusteda-formats = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "9ec6d02b3e89e9ff059f77204241bd647f704902" }
+rusteda-cli-shared = { package = "rusteda-cli-common", git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "9ec6d02b3e89e9ff059f77204241bd647f704902" }
 ruststa = { path = "crates/engines/ruststa" }
 ruststa-check = { path = "crates/verify/ruststa-check" }
 ruststa-fixtures = { path = "crates/verify/ruststa-fixtures" }
@@ -24,7 +24,7 @@ clap = { version = "=4.6.7", default-features = false, features = ["std", "deriv
 clap_complete = { version = "=4.6.11", default-features = false }
 serde = { version = "=1.0.228", features = ["derive"] }
 # float_roundtrip: the decimal text of a stored f64 parses back to the same value.
-serde_json = { version = "=1.0.149", features = ["float_roundtrip"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 libc = "=0.2.189"
 thiserror = "=2.0.18"

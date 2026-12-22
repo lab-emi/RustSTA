@@ -18,7 +18,7 @@ use ruststa::engine::types::NetRow;
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../verification/fixtures/power/tiny.lib"
+    "/../../../verification/fixtures/synthetic/power/tiny.lib"
 );
 const PIPELINE: &str = "module top(input clk, a, output y);
 wire q;
