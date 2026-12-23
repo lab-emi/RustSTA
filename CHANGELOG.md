@@ -542,8 +542,9 @@ output apart from the tool version, the time stamps and the program path.
   for both `cpu` and `cuda` is `f64` (bit-identical to CPU), with `f32` opt-in via
   `--precision f32`.
 - Repository crates and specifications follow the shared RustEDA contract (`rusteda-core`,
-  `rusteda-workspace`, `rusteda-compute`, `rusteda-formats`, `rusteda-cli`); [`docs/roadmap.md`](docs/roadmap.md)
-  replaces `ROADMAP.md`, and [`docs/specs/compute/decisions.md`](docs/specs/compute/decisions.md)
+  `rusteda-workspace`, `rusteda-compute`, `rusteda-formats`, `rusteda-cli`). The
+  [roadmap at this revision](https://github.com/lab-emi/RustSTA/blob/74676ce985067dda2e95b3457354f677f23ccd22/docs/roadmap.md)
+  replaced `ROADMAP.md`. [`docs/specs/compute/decisions.md`](docs/specs/compute/decisions.md)
   supersedes [`docs/adr/0001-gpu-runtimes-and-native-cuda.md`](docs/adr/0001-gpu-runtimes-and-native-cuda.md).
 
 ### Removed
