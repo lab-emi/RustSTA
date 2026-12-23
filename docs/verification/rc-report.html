@@ -6,7 +6,7 @@
 <h2>模型补齐了什么</h2><div class="flow"><span>真实 RC 树</span><b>→</b><span>三阶导纳矩 / π</span><b>→</b><span>电荷匹配 Ceff</span><b>→</b><span>驱动波形与接收端 slew</span></div>
 <p>单元驱动采用有限斜坡 Thevenin 模型，求解有效电容并保留非线性波形尾部。接收端用逐负载 Elmore 一阶矩建立单极点阈值模型；输入端口采用显式指数响应约定。一阶矩和电压阈值延迟分别处理。</p>
 <p>修复了已解析 Liberty 元数据的传递：GF180 的 30%–70% 阈值和 0.5 slew derate 会进入计算。阈值不再由库名推断。驱动电阻仍是 NLDM 延迟敏感度的代理值，属于明确的近似；没有声称获得晶体管直流参数、CCS 或串扰分析能力。</p>
-<h2>双 PDK 结果</h2><div class="scroll"><table><thead><tr><th>PDK</th><th>时钟</th><th>约束端点</th><th>最大差 ps</th><th>最差 hold ps</th><th>该基准 setup/hold</th></tr></thead><tbody><tr><td>sky130</td><td>propagated</td><td>8</td><td>0.549097</td><td>0.246889</td><td>met</td></tr><tr><td>gf180</td><td>propagated</td><td>8</td><td>0.301794</td><td>-635.534583</td><td>violated</td></tr></tbody></table></div>
+<h2>双 PDK 结果</h2><div class="scroll" tabindex="0"><table><thead><tr><th>PDK</th><th>时钟</th><th>约束端点</th><th>最大差 ps</th><th>最差 hold ps</th><th>该基准 setup/hold</th></tr></thead><tbody><tr><td>sky130</td><td>propagated</td><td>8</td><td>0.549097</td><td>0.246889</td><td>met</td></tr><tr><td>gf180</td><td>propagated</td><td>8</td><td>0.301794</td><td>-635.534583</td><td>violated</td></tr></tbody></table></div>
 <p>每个 PDK 比对 8 个端点的 setup / hold，未约束端点为 0。完整重算与更新检查一致；实际时钟缓冲单元替换和恢复也通过增量 / 完整一致性验证。</p>
 <p class="notice"><strong>精度验收 passed，完整流程仍为 partial。</strong>GF180 保留 4 个 hold 违例，最差约 −635.5 ps。现有 sky130 基准的名义 setup / hold 满足约束，但 hold 裕量仅约 0.247 ps。通过 1 ps 对照门槛不等于签核，后续仍需物理时序修复及更完整的验证。</p>
 <h2>后布线反馈链路</h2><div class="flow"><span>RTL / 逻辑等价</span><b>→</b><span>放置 / CTS / 信号布线</span><b>→</b><span>外部提取 SPEF</span><b>→</b><span>RustSTA / 参考检查</span></div>

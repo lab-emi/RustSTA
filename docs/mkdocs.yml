@@ -70,7 +70,9 @@ markdown_extensions:
       custom_checkbox: true
 extra_css:
   - stylesheets/rusteda.css
+  - stylesheets/accessibility.css
 extra_javascript:
+  - javascripts/navigation.js
   - javascripts/banner.js
 validation:
   nav:

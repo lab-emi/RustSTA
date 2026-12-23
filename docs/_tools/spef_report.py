@@ -28,11 +28,11 @@ def main():
 <div class="cards"><div class="card"><div class="big">__TESTS__</div>常规测试通过<br><span class="muted">另有双 PDK 实际单元替换验证</span></div><div class="card"><div class="big">4 / 4</div>独立 RC 一阶矩验证通过<br><span class="muted">分支、零电阻、非对称与宽数值范围</span></div><div class="card"><div class="big">2 / 2</div>CPU / CUDA 验证通过<br><span class="muted">f64 结果逐位一致</span></div></div>
 <h2>已实现的范围</h2><ul><li>详细 D_NET、NAME_MAP、端口 / 引脚、接地和耦合电容、电阻；NS/PS、PF/FF、OHM/KOHM 单位换算。</li><li>gzip CRC、截断、解压膨胀、非法索引、错误方向与缺失标注检查；失败不改变 HEAD。</li><li>零电阻收缩、树状 RC 的 Elmore 一阶矩、实际引脚电容与输出负载；不可用的网格拓扑会明确报错。</li><li>显式提取 corner、PARASIT 存储、过期结果失效；支持完整重算和增量一致性检查。</li></ul>
 <p class="notice">当前模型是<strong>集总 NLDM + 一阶 Elmore，耦合按系数 1 接地</strong>，不求解有效电容波形或串扰。格式支持、模型验证、与其他计算器的一致性以及设计时序闭合，是不同的结论。</p>
-<h2>独立节点方程验证</h2><p>Ngspice 通过独立节点方程 Gτ=C 计算一阶矩，RustSTA 通过树归约计算。下表单位均为 ns，不是 50% 电压阈值延迟。</p><div class="scroll"><table><thead><tr><th>案例</th><th>RustSTA</th><th>独立节点求解</th><th>绝对差</th></tr></thead><tbody>__NODAL__</tbody></table></div>
-<h2>双 PDK 实际提取</h2><div class="scroll"><table><thead><tr><th>PDK</th><th>RC 网</th><th>RC 节点</th><th>输入</th><th>未约束端点</th><th>R=0 校准差 ps</th><th>完整 RC 差 ps</th></tr></thead><tbody>__PDKS__</tbody></table></div>
+<h2>独立节点方程验证</h2><p>Ngspice 通过独立节点方程 Gτ=C 计算一阶矩，RustSTA 通过树归约计算。下表单位均为 ns，不是 50% 电压阈值延迟。</p><div class="scroll" tabindex="0"><table><thead><tr><th>案例</th><th>RustSTA</th><th>独立节点求解</th><th>绝对差</th></tr></thead><tbody>__NODAL__</tbody></table></div>
+<h2>双 PDK 实际提取</h2><div class="scroll" tabindex="0"><table><thead><tr><th>PDK</th><th>RC 网</th><th>RC 节点</th><th>输入</th><th>未约束端点</th><th>R=0 校准差 ps</th><th>完整 RC 差 ps</th></tr></thead><tbody>__PDKS__</tbody></table></div>
 <p>真实文件的节点、负载、传播时钟及完整 / 增量重算均通过功能验证。R=0 仅作为名称、电容和单元模型校准，不能代替真实提取。实际单元替换后仍与完整重算一致。</p>
 <p class="notice"><strong>严格参考比对仍为 partial。</strong>完整非零 RC 与 OpenSTA 默认计算器的差异约 3.15 / 6.79 ps，超过保持不变的 1 ps 门槛。不同计算器没有被假定为同一波形模型，差异未被隐藏或改写为通过；也不据此声称时序签核完成。</p>
-<h2>使用方法</h2><pre><code>rusteda init --workspace work --format json
+<h2>使用方法</h2><pre tabindex="0"><code>rusteda init --workspace work --format json
 rusteda import --workspace work --base-rev rev0 \
   --lib cells.lib --corner tt --netlist routed.v --sdc timing.sdc \
   --spef routed.spef.gz --spef-corner tt --format json
