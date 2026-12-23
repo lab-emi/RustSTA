@@ -24,6 +24,7 @@ free -h
   /usr/bin/time -v -o .work/docs-build.time timeout 180s \
     .work/docs-venv/bin/python -m mkdocs build --strict -f "$stage/mkdocs.yml" --site-dir "$PWD/.work/docs-site"
   .work/docs-venv/bin/python docs/_tools/post_build.py .work/docs-site
+  timeout 60s .work/docs-venv/bin/python docs/_tools/package_material.py .work/docs-site
   timeout 60s .work/docs-venv/bin/python docs/_tools/check_site.py .work/docs-site
 )
 ```

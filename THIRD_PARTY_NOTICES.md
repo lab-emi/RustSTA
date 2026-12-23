@@ -15,3 +15,12 @@ their own provenance check before distribution.
 
 The project specifications describe supported subsets of timing formats.
 IEEE 1481 and vendor reference manuals remain external publications.
+
+## Documentation site
+
+The standalone Material site includes [browser dependency notices](docs/_tools/site-notices.txt).
+Run `python3 docs/_tools/package_material.py .work/docs-site` after a
+fresh strict build and before sharing the export. This checks the
+reviewed theme files, removes unused search languages and the unused
+favicon, and includes `license.txt`, `notice.txt` and `site-notices.txt`.
+Keep all three files with a copy of the site.
