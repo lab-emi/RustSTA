@@ -15,7 +15,7 @@ use rusteda_formats::sdc::{EdgeScope, MinMaxScope};
 use super::clocks::ideal::IdealClockModel;
 use super::clocks::{ClockModel, source_edges_for_pin_tr};
 use super::exceptions::ExceptionContext;
-use super::lower::{GraphStartBuilder, StartRows};
+use super::lower::{GraphStartBuilder, StartRows, rc::load_bits};
 use super::tags::TagTable;
 use crate::engine::delay::ccs::CcsDrive;
 use crate::engine::delay::derate::{DelayKind, Derate, PathKind};
@@ -205,6 +205,7 @@ pub fn build_start_rows<D: Derate>(
                 else {
                     continue;
                 };
+                let mut early = [None; 2];
                 for an in An::ALL {
                     let Some(ck_arr) = clock_model.arrival(cid, src_edge, l.clock_pin, l.edge, an)
                     else {
@@ -221,6 +222,7 @@ pub fn build_start_rows<D: Derate>(
                             to,
                             an,
                             ck_arr.slew,
+                            &mut early[to.index()],
                         )?
                         else {
                             continue;
@@ -305,6 +307,7 @@ pub fn build_start_rows<D: Derate>(
     })
 }
 
+#[derive(Clone, Copy)]
 struct LaunchValue {
     delay: f64,
     slew: f64,
@@ -328,6 +331,7 @@ fn launch_value(
     to: Tr,
     an: An,
     ck_slew: f64,
+    early: &mut Option<(u64, DriverLoad, LaunchValue)>,
 ) -> Result<Option<LaunchValue>, Diag> {
     let prop_arc = lib.arc(global_arc);
     if prop_arc.delay[to.index()] == NO_TABLE && prop_arc.slew[to.index()] == NO_TABLE {
@@ -338,6 +342,14 @@ fn launch_value(
         NetTarget::Net(net) => net_loads.physical_load(net, to, an, c_load),
         _ => DriverLoad::Lumped { c: c_load },
     };
+    if an == An::Late
+        && !lib.has_ccs()
+        && let Some((s, cap, value)) = *early
+        && s == ck_slew.to_bits()
+        && load_bits(cap) == load_bits(load)
+    {
+        return Ok(Some(value));
+    }
     let rejected = |reason: String| {
         let load = match load {
             DriverLoad::Lumped { c } => format!("{c} pF"),
@@ -382,12 +394,16 @@ fn launch_value(
             ds.delay, ds.slew
         )));
     }
-    Ok(Some(LaunchValue {
+    let value = LaunchValue {
         delay: ds.delay,
         slew: ds.slew.max(0.0),
         thevenin: drive,
         ccs: None,
-    }))
+    };
+    if an == An::Early {
+        *early = Some((ck_slew.to_bits(), load, value));
+    }
+    Ok(Some(value))
 }
 
 /// The output transitions `[tr][an]` of launch arc `li` when it is an ideal launch of `graph`:
@@ -424,6 +440,7 @@ pub(crate) fn ideal_launch_transition(
                 .filter(|&c| !clock_model.is_propagated(c)),
         );
     for cid in clocks {
+        let mut early = [None; 2];
         for an in An::ALL {
             let ck_slew = clock_model.clock_transition(cid, l.edge, an);
             for to in Tr::ALL {
@@ -437,6 +454,7 @@ pub(crate) fn ideal_launch_transition(
                     to,
                     an,
                     ck_slew,
+                    &mut early[to.index()],
                 )? {
                     let e = &mut slew[to.index()][an.index()];
                     *e = an.merge(s, *e);
@@ -485,6 +503,7 @@ pub(crate) fn launch_transitions(
         let mut any = false;
         for &(cid, bits) in clock_model.pin_clocks(l.clock_pin) {
             for src_edge in source_edges_for_pin_tr(l.edge, bits) {
+                let mut early = [None; 2];
                 for an in An::ALL {
                     let Some(ck_arr) = clock_model.arrival(cid, src_edge, l.clock_pin, l.edge, an)
                     else {
@@ -501,6 +520,7 @@ pub(crate) fn launch_transitions(
                             to,
                             an,
                             ck_arr.slew,
+                            &mut early[to.index()],
                         )? {
                             let e = &mut slew[to.index()][an.index()];
                             *e = an.merge(s, *e);
@@ -673,7 +693,7 @@ pub fn eval_driving_cell<D: Derate>(
     )
 }
 
-fn eval_driving_cell_loads<D: Derate>(
+pub(crate) fn eval_driving_cell_loads<D: Derate>(
     spec: &DrivingCellSpec,
     port_node: NodeId,
     lib: &TimingLib,
@@ -727,6 +747,7 @@ fn eval_driving_cell_loads<D: Derate>(
                 if !outs[to.index()] {
                     continue;
                 }
+                let mut early = None;
                 for an in An::ALL {
                     let load = loads[to.index()][an.index()];
                     let scale = if mult != 0.0 { mult } else { 1.0 };
@@ -738,7 +759,16 @@ fn eval_driving_cell_loads<D: Derate>(
                             r: r * scale,
                         },
                     };
-                    let (ds_full, drive) = lib.arc_delay_drive_3d(arc_id, to, s_in_val, load, 0.0);
+                    let (ds_full, drive) = if let Some((cap, value)) = early
+                        && !lib.has_ccs()
+                        && load_bits(cap) == load_bits(load)
+                    {
+                        value
+                    } else {
+                        let value = lib.arc_delay_drive_3d(arc_id, to, s_in_val, load, 0.0);
+                        early = Some((load, value));
+                        value
+                    };
                     let ds_zero =
                         lib.arc_delay(arc_id, to, an, s_in_val, DriverLoad::Lumped { c: 0.0 });
                     let raw_incr = ds_full.delay - ds_zero.delay
@@ -784,7 +814,7 @@ fn eval_driving_cell_loads<D: Derate>(
 }
 
 #[inline]
-fn edge_matches(scope: EdgeScope, tr: Tr) -> bool {
+pub(crate) fn edge_matches(scope: EdgeScope, tr: Tr) -> bool {
     match scope {
         EdgeScope::Rise => tr == Tr::Rise,
         EdgeScope::Fall => tr == Tr::Fall,
@@ -793,7 +823,7 @@ fn edge_matches(scope: EdgeScope, tr: Tr) -> bool {
 }
 
 #[inline]
-fn minmax_matches(scope: MinMaxScope, an: An) -> bool {
+pub(crate) fn minmax_matches(scope: MinMaxScope, an: An) -> bool {
     match scope {
         MinMaxScope::Min => an == An::Early,
         MinMaxScope::Max => an == An::Late,

@@ -2,13 +2,13 @@
 // SPDX-FileCopyrightText: 2026 RustSTA contributors
 
 //! Tag-independent f64 waveform preparation (STA-REQ-0723).
+use crate::engine::delay::{nldm, rc_fast};
 pub(crate) mod reuse;
+pub(crate) mod solves;
 use super::*;
 use crate::engine::delay::ccs::CcsDrive;
 use rusteda_compute::rc::{self, Pi};
 use rusteda_compute::timing::{ArcClass, ArcValues, lut::lookup};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// The worst slew, its driver waveform and that waveform's root crossing at one node, per
 /// [tr * 2 + an].
@@ -56,12 +56,8 @@ fn wire_after_driver(
     tau: f64,
     t: rc::Thresholds,
 ) -> Result<(f64, f64), ComputeError> {
-    match root {
-        Some(r) if r.solves(pi, t.output) => {
-            rc::wire_from_driver_root(pi, res, duration, r.crossing, tau, t)
-        }
-        _ => rc::wire_from_driver(pi, res, duration, tau, t),
-    }
+    let solved = root.filter(|r| r.solves(pi, t.output)).map(|r| r.crossing);
+    rc_fast::wire(pi, res, duration, solved, tau, t)
 }
 
 /// The tag-independent RC values of every arc of `lowered` under `wire` (`STA-REQ-0723`), and,
@@ -86,8 +82,8 @@ pub(crate) fn prepare(
     // The arcs that a cone lowering left out are charged as if they were prepared, so that the
     // budgets decide, and report, as for the whole graph (STA-REQ-0713).
     let charged_arcs = (arcs as u64).saturating_add(lowered.pruned.arcs());
-    // The sweep also holds, per node, its rows, its count of unfinished sources and its finished
-    // wave, and one load entry per arc, while it runs.
+    // The sweep also holds the per-node rows and finished wave, plus one load
+    // entry per arc while it runs.
     let bytes = (n as u64)
         .saturating_mul(32 + 96 + 56 + 128)
         .saturating_add(charged_arcs.saturating_mul(192));
@@ -181,11 +177,41 @@ pub(crate) fn prepare(
             return Err(Diag::error("T0023", "RC waveform cache budget exceeded"));
         }
         cache.save_inputs(graph, view, wire, lib);
+        // Only standard immutable library tables are eligible. Synthetic
+        // latch tables are rebuilt on each analysis and can reuse indices.
+        if std::ptr::eq(shared.luts.luts.as_ref(), lib.lut_bank.luts.as_slice())
+            && std::ptr::eq(shared.luts.data.as_ref(), lib.lut_bank.data.as_slice())
+        {
+            cache.solve_budget = max_bytes - bytes - snapshots;
+        }
     }
     let prior = prior.filter(|p| retain && p.compatible(shared, &cache, lib));
+    if let Some(old) = prior
+        && old
+            .lowered
+            .rc_cache
+            .library
+            .upgrade()
+            .is_some_and(|p| std::ptr::eq(p.as_ref(), lib))
+        && let Some(solves) =
+            solves::Solves::for_problem(&old.lowered.rc_cache.solves, arcs, cache.solve_budget)
+    {
+        let _ = cache.solves.set(solves.clone());
+    }
+    // Grow the numerical memo lazily when sparse edits begin. Cold
+    // sweeps and broad post-placement rebinds would populate it with
+    // one-off solutions and evict those used by the next checkpoint.
+    if prior.is_some_and(|p| p.live.is_none()) {
+        lowered.rc_cache.solves.clone_from(&cache.solves);
+    }
+    let shared: &LoweredCorner<'_> = lowered;
     let mut evaluated = n;
-    let drives = if ordered && prior.is_none() {
-        sweep_ready(
+    // Clock propagation has very few starts and only reaches a small
+    // part of the levelized graph. Avoid a task and two synchronization
+    // objects per unused node. This selection never changes arc order.
+    let sparse_starts = !wire_records && shared.starts.slew.len() < n / 16;
+    let drives = if ordered && !sparse_starts && arcs >= n / 8 && rayon::current_num_threads() > 1 {
+        sweep_levels(
             shared,
             graph,
             view,
@@ -194,6 +220,8 @@ pub(crate) fn prepare(
             &mut arc_values,
             &mut wires,
             retain.then_some(&mut cache),
+            prior,
+            &mut evaluated,
         )?
     } else {
         sweep_in_order(
@@ -224,10 +252,11 @@ pub(crate) fn prepare(
 /// so that the finished state of a node's sources is final when the node is prepared.
 fn sources_precede(lowered: &LoweredCorner<'_>) -> bool {
     let in_ptr = &lowered.csr.in_ptr;
-    (0..lowered.csr.nodes()).all(|v| {
-        lowered.csr.in_arcs[in_ptr[v] as usize..in_ptr[v + 1] as usize]
+    lowered.csr.level_ptr.windows(2).all(|pair| {
+        let first = pair[0] as usize;
+        lowered.csr.in_arcs[in_ptr[first] as usize..in_ptr[pair[1] as usize] as usize]
             .iter()
-            .all(|arc| (arc.src as usize) < v)
+            .all(|arc| (arc.src as usize) < first)
     })
 }
 
@@ -258,20 +287,19 @@ impl Sources for Swept<'_> {
 }
 
 /// The finished wave of one node in a dependency-ordered sweep.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Wave {
+    unchanged: bool,
+    reused: bool,
     slew: [f64; 4],
     drive: [Option<(f64, f64)>; 4],
     /// The root crossings, only for a node with any.
     root: Option<Box<[Option<DriveRoot>; 4]>>,
 }
 
-impl Sources for [OnceLock<Wave>] {
+impl Sources for [Wave] {
     fn wave(&self, src: usize, j: usize) -> (f64, Option<(f64, f64)>, Option<DriveRoot>) {
-        // A node starts only once all of its sources have finished (`sweep_ready`).
-        let w = self[src]
-            .get()
-            .expect("the sources of a node finish before it starts");
+        let w = &self[src];
         (w.slew[j], w.drive[j], w.root.as_ref().and_then(|r| r[j]))
     }
 }
@@ -299,16 +327,37 @@ fn sweep_in_order(
     let mut unchanged = vec![false; n];
     for v in 0..n {
         let range = reuse::range(lowered, v);
+        // A sparse clock problem has many isolated, unseeded positions.
+        // Leave their preinitialized absent state intact.
+        if prior.is_none()
+            && lowered.start_ccs_drives.is_empty()
+            && (range.is_empty()
+                || wires.is_empty()
+                    && lowered.csr.in_arcs[range.clone()].iter().all(|e| {
+                        let s = cache.slews[e.src as usize];
+                        s == [absent(0), absent(1), absent(0), absent(1)]
+                    }))
+            && lowered.starts.find(v as u32).is_none()
+        {
+            cache.root_of.push(u32::MAX);
+            continue;
+        }
         let mapped = prior.and_then(|old| old.position(graph.order()[v]).map(|p| (old, p)));
         if let Some((old, p)) = mapped
-            && old.clean(lowered, graph, cache, &unchanged, v, p)
+            && let Some((slew, drive, root)) = old.reuse(
+                lowered,
+                graph,
+                cache,
+                |src| unchanged[src],
+                v,
+                p,
+                &mut arc_values[range.clone()],
+                &mut wires[range.clone()],
+            )
         {
-            let src = reuse::range(old.lowered, p);
-            arc_values[range.clone()].copy_from_slice(&old.lowered.arc_values[src.clone()]);
-            wires[range].copy_from_slice(&old.lowered.wires[src]);
-            cache.slews[v] = old.lowered.rc_cache.slews[p];
-            drives[v] = old.lowered.drives[p];
-            cache.push_root(old.lowered.rc_cache.root(p));
+            cache.slews[v] = slew;
+            drives[v] = drive;
+            cache.push_root(root);
             unchanged[v] = true;
             *evaluated -= 1;
             continue;
@@ -338,83 +387,93 @@ fn sweep_in_order(
     Ok(drives)
 }
 
-/// What every task of [`sweep_ready`] shares.
-struct Ready<'s, 'a> {
-    lowered: &'s LoweredCorner<'a>,
-    graph: &'s TimingGraph,
-    view: &'s NetlistView<'s>,
-    wire: &'s dyn WireModel,
-    lib: &'s TimingLib,
-    /// The rows of the arc tables of each node, taken by the one task that prepares it.
-    rows: Vec<Mutex<(&'s mut [ArcValues], &'s mut [WireRec])>>,
-    /// The number of arcs into each node whose source has not finished.
-    pending: Vec<AtomicU32>,
-    /// CSR offsets (`n + 1`) and destinations of the arcs out of each node.
-    load_ptr: Vec<u32>,
-    loads: Vec<u32>,
-    waves: Vec<OnceLock<Wave>>,
-    /// The failed node earliest in topological order, and its error.
-    failed: Mutex<Option<(usize, Diag)>>,
+/// Each level reads an immutable prefix and writes contiguous, disjoint
+/// slices of the CSR arc table. No per-node locks, work queues or atomic
+/// fan-in counters are needed. Merge errors in topological order.
+struct Sweep<'a> {
+    lowered: &'a LoweredCorner<'a>,
+    graph: &'a TimingGraph,
+    view: &'a NetlistView<'a>,
+    wire: &'a dyn WireModel,
+    lib: &'a TimingLib,
+    prior: Option<(reuse::Prior<'a>, &'a reuse::Cache)>,
 }
 
-impl Ready<'_, '_> {
-    /// Prepares `v`, then each node that it leaves without unfinished sources: one in this task,
-    /// the others in new tasks of `scope`.
-    fn run<'scope>(&'scope self, scope: &rayon::Scope<'scope>, mut v: usize) {
-        loop {
-            let wave = {
-                let mut rows = self.rows[v].lock().unwrap_or_else(PoisonError::into_inner);
-                let (values, records) = &mut *rows;
-                node_wave(
+impl Sweep<'_> {
+    fn run(
+        &self,
+        done: &[Wave],
+        first: usize,
+        level: &mut [Wave],
+        values: &mut [ArcValues],
+        records: &mut [WireRec],
+    ) -> Result<(), Diag> {
+        let offsets = &self.lowered.csr.in_ptr;
+        let base = offsets[first] as usize;
+        if level.len() >= 24 {
+            let mid = level.len() / 2;
+            let split = offsets[first + mid] as usize - base;
+            let (left, right) = level.split_at_mut(mid);
+            let (a, b) = values.split_at_mut(split);
+            let (x, y) = records.split_at_mut(split.min(records.len()));
+            let (lo, hi) = rayon::join(
+                || self.run(done, first, left, a, x),
+                || self.run(done, first + mid, right, b, y),
+            );
+            lo?;
+            return hi;
+        }
+        for (i, out) in level.iter_mut().enumerate() {
+            let v = first + i;
+            let range = offsets[v] as usize - base..offsets[v + 1] as usize - base;
+            let arcs = &mut values[range.clone()];
+            let wires = records.get_mut(range).unwrap_or_default();
+            let mapped = self
+                .prior
+                .and_then(|(old, cache)| Some((old, cache, old.position(self.graph.order()[v])?)));
+            let saved = mapped.and_then(|(old, cache, p)| {
+                old.reuse(
+                    self.lowered,
+                    self.graph,
+                    cache,
+                    |src| done[src].unchanged,
+                    v,
+                    p,
+                    arcs,
+                    wires,
+                )
+            });
+            let (slew, drive, root) = match saved {
+                Some(w) => w,
+                None => node_wave(
                     self.lowered,
                     self.graph,
                     self.view,
                     self.wire,
                     self.lib,
                     v,
-                    values,
-                    records,
-                    self.waves.as_slice(),
-                )
+                    arcs,
+                    wires,
+                    done,
+                )?,
             };
-            match wave {
-                Ok((slew, drive, root)) => {
-                    let root = root.iter().any(Option::is_some).then(|| Box::new(root));
-                    let _ = self.waves[v].set(Wave { slew, drive, root });
-                }
-                Err(e) => {
-                    // The nodes that read this one never start.
-                    let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
-                    if failed.as_ref().is_none_or(|(first, _)| v < *first) {
-                        *failed = Some((v, e));
-                    }
-                    return;
-                }
-            }
-            let mut next = None;
-            for &w in &self.loads[self.load_ptr[v] as usize..self.load_ptr[v + 1] as usize] {
-                if self.pending[w as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
-                    if let Some(other) = next.replace(w as usize) {
-                        scope.spawn(move |scope| self.run(scope, other));
-                    }
-                }
-            }
-            match next {
-                Some(w) => v = w,
-                None => return,
-            }
+            let reused = saved.is_some();
+            let unchanged =
+                reused || mapped.is_some_and(|(old, _, p)| old.same_wave(p, slew, &drive, root));
+            *out = Wave {
+                unchanged,
+                reused,
+                slew,
+                drive,
+                root: root.iter().any(Option::is_some).then(|| Box::new(root)),
+            };
         }
+        Ok(())
     }
 }
 
-/// [`node_wave`] of every node, each as soon as the last of its sources has finished, on the
-/// rayon pool (`sources_precede` holds). A node reads only the final state of its sources, so the
-/// values are those of the in-order sweep in every bit, whatever the schedule; there are no level
-/// barriers at which threads wait for the slowest node of a level. Returns the driver waveforms
-/// of the nodes, or the error of the failed node earliest in topological order: the error that
-/// the in-order sweep returns, since every node before it, and every source of it, succeeds.
 #[allow(clippy::too_many_arguments)]
-fn sweep_ready(
+fn sweep_levels(
     lowered: &LoweredCorner<'_>,
     graph: &TimingGraph,
     view: &NetlistView<'_>,
@@ -423,79 +482,110 @@ fn sweep_ready(
     arc_values: &mut [ArcValues],
     wires: &mut [WireRec],
     mut cache: Option<&mut reuse::Cache>,
+    prior: Option<reuse::Prior<'_>>,
+    evaluated: &mut usize,
 ) -> Result<Vec<[Option<(f64, f64)>; 4]>, Diag> {
     let n = lowered.csr.nodes();
-    let in_ptr = &lowered.csr.in_ptr;
-    let in_arcs = &lowered.csr.in_arcs;
-    let mut rows = Vec::with_capacity(n);
-    let (mut values, mut records) = (arc_values, wires);
-    for v in 0..n {
-        let count = (in_ptr[v + 1] - in_ptr[v]) as usize;
-        let (value, rest) = std::mem::take(&mut values).split_at_mut(count);
-        values = rest;
-        let record_count = count.min(records.len());
-        let (record, rest) = std::mem::take(&mut records).split_at_mut(record_count);
-        records = rest;
-        rows.push(Mutex::new((value, record)));
-    }
-    let mut load_ptr = vec![0u32; n + 1];
-    for arc in in_arcs.iter() {
-        load_ptr[arc.src as usize + 1] += 1;
-    }
-    for v in 0..n {
-        load_ptr[v + 1] += load_ptr[v];
-    }
-    let mut fill = load_ptr.clone();
-    let mut loads = vec![0u32; in_arcs.len()];
-    for v in 0..n {
-        for arc in &in_arcs[in_ptr[v] as usize..in_ptr[v + 1] as usize] {
-            let at = &mut fill[arc.src as usize];
-            loads[*at as usize] = v as u32;
-            *at += 1;
-        }
-    }
-    drop(fill);
-    let ready = Ready {
+    let mut waves = Vec::with_capacity(n);
+    let sweep = Sweep {
         lowered,
         graph,
         view,
         wire,
         lib,
-        rows,
-        pending: (0..n)
-            .map(|v| AtomicU32::new(in_ptr[v + 1] - in_ptr[v]))
-            .collect(),
-        load_ptr,
-        loads,
-        waves: (0..n).map(|_| OnceLock::new()).collect(),
-        failed: Mutex::new(None),
+        prior: prior.zip(cache.as_deref()),
     };
-    let starts: Vec<usize> = (0..n).filter(|&v| in_ptr[v] == in_ptr[v + 1]).collect();
-    rayon::scope(|scope| {
-        let ready = &ready;
-        for chunk in starts.chunks(64) {
-            scope.spawn(move |scope| {
-                for &v in chunk {
-                    ready.run(scope, v);
-                }
-            });
+    for bound in lowered.csr.level_ptr.windows(2) {
+        let first = bound[0] as usize;
+        let last = bound[1] as usize;
+        if first == last {
+            continue;
         }
-    });
-    let Ready { waves, failed, .. } = ready;
-    if let Some((_, e)) = failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
-        return Err(e);
+        waves.resize_with(last, Wave::default);
+        let (done, level) = waves.split_at_mut(first);
+        let range = lowered.csr.in_ptr[first] as usize..lowered.csr.in_ptr[last] as usize;
+        sweep.run(
+            done,
+            first,
+            level,
+            &mut arc_values[range.clone()],
+            wires.get_mut(range).unwrap_or_default(),
+        )?;
+    }
+    if let Some(c) = cache.as_deref_mut() {
+        c.slews.reserve(n);
+        c.root_of.reserve(n);
     }
     Ok(waves
         .into_iter()
-        .map(|w| {
-            let wave = w.into_inner().expect("every node finishes when none fails");
-            if let Some(cache) = cache.as_deref_mut() {
-                cache.slews.push(wave.slew);
-                cache.push_root(wave.root.map_or([None; 4], |r| *r));
+        .map(|wave| {
+            *evaluated -= usize::from(wave.reused);
+            if let Some(c) = cache.as_deref_mut() {
+                c.slews.push(wave.slew);
+                c.push_root(wave.root.map_or([None; 4], |r| *r));
             }
             wave.drive
         })
         .collect())
+}
+
+/// A bound's driving waveform. Include the optional crossing, even when
+/// the delay routine can also derive it from a pi and the driver.
+pub(crate) type InputWave = (f64, Option<(f64, f64)>, Option<DriveRoot>);
+
+pub(crate) fn load_bits(load: DriverLoad) -> [u64; 4] {
+    match load {
+        DriverLoad::Lumped { c } => [0, c.to_bits(), 0, 0],
+        DriverLoad::Pi { c_near, r, c_far } => [1, c_near.to_bits(), r.to_bits(), c_far.to_bits()],
+    }
+}
+
+fn root_bits(r: Option<DriveRoot>) -> Option<([u64; 5], Option<[u64; 2]>)> {
+    r.map(|r| {
+        (
+            [r.pi.near, r.pi.far, r.pi.resistance, r.output, r.crossing].map(f64::to_bits),
+            r.ccs_far.map(|a| a.map(f64::to_bits)),
+        )
+    })
+}
+
+/// Only extracted NLDM has a complete, bound-independent solver once these
+/// arguments are fixed. In particular a generic wire load model can use the
+/// bound directly, and CCS can use bound-specific aggressors. The caller
+/// applies any early/late delay factors *after* this unscaled solve.
+pub(crate) fn same_bound_inputs(
+    early: InputWave,
+    late: InputWave,
+    caps: [f64; 2],
+    raw: &GraphArc,
+    target: NetTarget,
+    tr: Tr,
+    wire: &dyn WireModel,
+) -> bool {
+    let drive = |v: Option<(f64, f64)>| v.map(|(r, t)| (r.to_bits(), t.to_bits()));
+    if early.0.to_bits() != late.0.to_bits()
+        || caps[0].to_bits() != caps[1].to_bits()
+        || drive(early.1) != drive(late.1)
+        || root_bits(early.2) != root_bits(late.2)
+        || wire.scope_name() != "spef_rc"
+    {
+        return false;
+    }
+    let net = match raw.kind {
+        ArcKind::Net { net } => {
+            let moment = |an| wire.elmore(raw.dst, tr, an).map(f64::to_bits);
+            if moment(An::Early) != moment(An::Late) {
+                return false;
+            }
+            net
+        }
+        _ => match target {
+            NetTarget::Net(net) => net,
+            _ => return true,
+        },
+    };
+    let load = |an| wire.physical_load(net, tr, an).map(load_bits);
+    load(An::Early) == load(An::Late)
 }
 
 /// The arcs into the node `v`, from the finished state of its sources. Writes only this node's
@@ -532,6 +622,8 @@ fn node_wave(
         }
     }
     let first = lowered.csr.in_ptr[v] as usize;
+    let target = view.node_net(node);
+    let nldm = !lib.has_ccs();
     for (offset, values) in arc_values.iter_mut().enumerate() {
         let k = first + offset;
         let mut record = wires.get_mut(offset);
@@ -544,25 +636,41 @@ fn node_wave(
                 if !cls.allows(ti, to) {
                     continue;
                 }
+                let mut early = None;
+                let caps = [lowered.load[v][to * 2], lowered.load[v][to * 2 + 1]];
                 for an in 0..2 {
-                    let (s, drive, root) = sources.wave(in_arc.src as usize, ti * 2 + an);
+                    let input @ (s, drive, root) = sources.wave(in_arc.src as usize, ti * 2 + an);
                     if s == absent(an) {
                         continue;
                     }
-                    let value = arc_value(
-                        &lowered.luts,
-                        &cls,
-                        &raw,
-                        view,
-                        wire,
-                        lib,
-                        lowered.load[v][to * 2 + an],
-                        s,
-                        to,
-                        an,
-                        drive,
-                        root,
-                    )?;
+                    let value = if let Some((prev, value)) = early
+                        && nldm
+                        && same_bound_inputs(prev, input, caps, &raw, target, Tr::ALL[to], wire)
+                    {
+                        value
+                    } else {
+                        bound_arc_value(
+                            &lowered.luts,
+                            &cls,
+                            &raw,
+                            Some(view),
+                            lib.node_thresholds(view, raw.src),
+                            lib.node_thresholds(view, raw.dst),
+                            target,
+                            lowered.rc_cache.solves.get().map(AsRef::as_ref),
+                            wire,
+                            lib,
+                            lowered.load[v][to * 2 + an],
+                            s,
+                            to,
+                            an,
+                            drive,
+                            root,
+                        )?
+                    };
+                    if an == 0 {
+                        early = Some((input, value));
+                    }
                     if let (Some(tau), Some(record)) = (value.tau, record.as_deref_mut()) {
                         record.delay[to * 2 + an] = tau;
                     }
@@ -621,10 +729,49 @@ pub(crate) fn arc_value(
     drive: Option<(f64, f64)>,
     root: Option<DriveRoot>,
 ) -> Result<RcArcValue, Diag> {
+    bound_arc_value(
+        luts,
+        cls,
+        raw,
+        Some(view),
+        lib.node_thresholds(view, raw.src),
+        lib.node_thresholds(view, raw.dst),
+        view.node_net(raw.dst),
+        None,
+        wire,
+        lib,
+        lumped_load,
+        s,
+        to,
+        an,
+        drive,
+        root,
+    )
+}
+
+/// With fixed NLDM thresholds and a patched net row no frozen view is needed.
+/// The full engine supplies the view for CCS and mixed-library boundaries.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bound_arc_value(
+    luts: &CompiledLutBank<'_>,
+    cls: &ArcClass,
+    raw: &GraphArc,
+    view: Option<&NetlistView<'_>>,
+    source: crate::engine::input::libview::CornerThresholds,
+    destination: crate::engine::input::libview::CornerThresholds,
+    target: NetTarget,
+    solves: Option<&solves::Solves>,
+    wire: &dyn WireModel,
+    lib: &TimingLib,
+    lumped_load: f64,
+    s: f64,
+    to: usize,
+    an: usize,
+    drive: Option<(f64, f64)>,
+    root: Option<DriveRoot>,
+) -> Result<RcArcValue, Diag> {
     let (tr, bound) = (Tr::ALL[to], An::ALL[an]);
     if let ArcKind::Net { net } = raw.kind {
-        let source = lib.node_thresholds(view, raw.src);
-        let destination = lib.node_thresholds(view, raw.dst);
         let converted_slew = source.convert_slew(destination, s, to == 1);
         if wire.scope_name() != "spef_rc" {
             let value = wire.load_delay(net, raw.dst, tr, bound, converted_slew);
@@ -672,11 +819,15 @@ pub(crate) fn arc_value(
             )),
             _ => None,
         };
-        let (d, q) = match pi {
+        let solve = || match pi {
             // The driver solved this net's root crossing already when its pi and output trip
             // point are the same.
             Some(((res, duration), pi)) => wire_after_driver(pi, res, duration, root, tau, t),
             None => rc::wire(tau, s, t, primary),
+        };
+        let (d, q) = match solves {
+            Some(cache) => cache.sink(to, s, pi, root, tau, t, primary, solve),
+            None => solve(),
         }
         .map_err(|e| Diag::error("T0077", e.to_string()))?;
         return Ok(RcArcValue {
@@ -687,8 +838,8 @@ pub(crate) fn arc_value(
             root: None,
         });
     }
-    let t = lib.node_thresholds(view, raw.dst).rc(to == 1);
-    let load = match view.node_net(raw.dst) {
+    let t = destination.rc(to == 1);
+    let load = match target {
         NetTarget::Net(net) => wire.physical_load(net, tr, bound),
         _ => None,
     };
@@ -705,8 +856,26 @@ pub(crate) fn arc_value(
             far: c_far,
             resistance: r,
         };
-        if let Some((inst, local)) = raw.kind.inst_and_lib_arc()
-            && let NetTarget::Net(net) = view.node_net(raw.dst)
+        let table = nldm::Pair::new(luts, cls, to, s);
+        let eval = |cap| match &table {
+            Some(pair) => {
+                let (delay, q, ds) = pair.lookup_with_slope(cap);
+                (delay, q, Some(ds))
+            }
+            None => {
+                let (delay, q) = eval(cap);
+                (delay, q, None)
+            }
+        };
+        if let Some(cache) = solves {
+            return cache
+                .gate(cls, to, s, pi, t, eval)
+                .map_err(|e| Diag::error("T0077", e.to_string()));
+        }
+        if lib.has_ccs()
+            && let Some(view) = view
+            && let Some((inst, local)) = raw.kind.inst_and_lib_arc()
+            && let NetTarget::Net(net) = target
         {
             let cell = view.frozen().instances[inst as usize].cell;
             let compiled = lib.cell(view.cell_name(cell)).expect("timing graph cell");
@@ -721,7 +890,7 @@ pub(crate) fn arc_value(
                 });
             }
         }
-        let p = crate::engine::delay::driver::pi_drive(pi, t, eval)
+        let p = crate::engine::delay::driver::with_derivative(pi, t, eval)
             .map_err(|e| Diag::error("T0077", e.to_string()))?;
         Ok(RcArcValue {
             delay: p.delay,
@@ -759,6 +928,113 @@ mod tests {
             output,
             derate: 1.0,
         }
+    }
+
+    // STA-REQ-0722, STA-REQ-0729. Compare with two independent scalar
+    // calls. A one-bit change must force a solve even if both solves happen
+    // to round to the same value.
+    #[test]
+    fn early_late_reuse_requires_the_same_wave_load_and_sink_moment() {
+        use crate::engine::types::DelaySlew;
+        struct Split {
+            load: [DriverLoad; 2],
+            tau: [f64; 2],
+        }
+        impl WireModel for Split {
+            fn scope_name(&self) -> &'static str {
+                "spef_rc"
+            }
+            fn physical_load(&self, _: NetRow, _: Tr, a: An) -> Option<DriverLoad> {
+                Some(self.load[a.index()])
+            }
+            fn elmore(&self, _: NodeId, _: Tr, a: An) -> Option<f64> {
+                Some(self.tau[a.index()])
+            }
+            fn driver_load(&self, _: NetRow, a: An, _: f64) -> DriverLoad {
+                self.load[a.index()]
+            }
+            fn load_delay(&self, _: NetRow, _: NodeId, _: Tr, _: An, _: f64) -> DelaySlew {
+                unreachable!()
+            }
+        }
+        let net = NetRow(0);
+        let edge = GraphArc {
+            src: NodeId(0),
+            dst: NodeId(1),
+            kind: ArcKind::Net { net },
+            sense: ArcSense::NonUnate,
+        };
+        let load = DriverLoad::Pi {
+            c_near: 0.004,
+            r: 0.7,
+            c_far: 0.011,
+        };
+        let mut wire = Split {
+            load: [load; 2],
+            tau: [0.006; 2],
+        };
+        let t = trips(0.5);
+        let mut derates = crate::engine::delay::derate::TimingDerate::default();
+        derates.set(An::Early, 0.9).unwrap();
+        derates.set(An::Late, 1.1).unwrap();
+        let same = |wire: &Split, a: InputWave, b: InputWave, caps| {
+            same_bound_inputs(a, b, caps, &edge, NetTarget::Net(net), Tr::Rise, wire)
+        };
+        let early = (0.03_f64, None, None);
+        let check = |wire: &Split, late: f64, expected: bool| {
+            let reuse = same(wire, early, (late, None, None), [0.015; 2]);
+            assert_eq!(reuse, expected);
+            let fresh = |an: An, s| rc::wire(wire.tau[an.index()], s, t, false).unwrap();
+            let raw = fresh(An::Early, early.0);
+            let actual = if reuse { raw } else { fresh(An::Late, late) };
+            let reference = fresh(An::Late, late);
+            let bits =
+                |(d, s): (f64, f64), an| [(d * derates.for_bound(an)).to_bits(), s.to_bits()];
+            assert_eq!(bits(actual, An::Late), bits(reference, An::Late));
+            if reuse {
+                assert_ne!(bits(raw, An::Early), bits(actual, An::Late));
+            }
+        };
+        check(&wire, early.0, true);
+        check(&wire, early.0.next_up(), false);
+        check(&wire, 0.042, false);
+        assert!(!same(&wire, early, early, [0.015, 0.015_f64.next_up()]));
+        let drive = (early.0, Some((1.0, 0.02)), None);
+        assert!(!same(
+            &wire,
+            drive,
+            (early.0, Some((1.0, 0.02_f64.next_up())), None),
+            [0.015; 2]
+        ));
+        let root = DriveRoot {
+            pi: Pi {
+                near: 0.004,
+                far: 0.011,
+                resistance: 0.7,
+            },
+            output: 0.5,
+            crossing: 0.018,
+            ccs_far: None,
+        };
+        let other = DriveRoot {
+            crossing: root.crossing.next_up(),
+            ..root
+        };
+        assert!(!same(
+            &wire,
+            (drive.0, drive.1, Some(root)),
+            (drive.0, drive.1, Some(other)),
+            [0.015; 2]
+        ));
+        wire.tau[1] = 0.008;
+        check(&wire, early.0, false);
+        wire.tau[1] = wire.tau[0];
+        wire.load[1] = DriverLoad::Pi {
+            c_near: 0.004,
+            r: 0.7_f64.next_up(),
+            c_far: 0.011,
+        };
+        check(&wire, early.0, false);
     }
 
     // STA-REQ-0729: a net wire takes its driver's root crossing only when that crossing was

@@ -878,7 +878,7 @@ fn eval_backward_pos(
     }
 }
 
-fn compute_pin_req_and_slack(
+pub(super) fn compute_pin_req_and_slack(
     v: usize,
     ntags: usize,
     node_values: &TimingValues,

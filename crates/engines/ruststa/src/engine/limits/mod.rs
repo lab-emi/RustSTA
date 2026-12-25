@@ -714,9 +714,12 @@ impl RowCollector {
 
     fn finish(self) -> (Vec<LimitRow>, [KindSummary; 6]) {
         let mut kinds = self.kinds;
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(self.heaps.iter().map(BinaryHeap::len).sum());
         for (i, heap) in self.heaps.into_iter().enumerate() {
-            let sorted = heap.into_sorted_vec();
+            // Each electrical rule has one row per node. Once the worst
+            // rows are known, sort this contiguous buffer in place.
+            let mut sorted = heap.into_vec();
+            sorted.sort_unstable();
             kinds[i].stored = sorted.len() as u64;
             rows.extend(sorted.into_iter().map(|h| h.0));
         }

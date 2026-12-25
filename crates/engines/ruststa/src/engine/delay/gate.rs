@@ -102,14 +102,26 @@ impl TimingLib {
             {
                 return Ok((ccs.root, None));
             }
+            let bank = self.lut_bank.as_compiled();
+            let pair = super::nldm::Pair::from_ids(
+                &bank,
+                pa.delay[out.index()],
+                pa.slew[out.index()],
+                slew,
+            );
             let eval = |c| {
+                if let Some(pair) = &pair {
+                    let (delay, q, slope) = pair.lookup_with_slope(c);
+                    return (delay, q.max(0.0), Some(slope));
+                }
                 let x = [slew, c, axis3];
                 (
                     self.lut_bank.eval(pa.delay[out.index()], x),
                     self.lut_bank.eval(pa.slew[out.index()], x),
+                    None,
                 )
             };
-            let p = super::driver::pi_drive(
+            let p = super::driver::with_derivative(
                 rusteda_compute::rc::Pi {
                     near: c_near,
                     far: c_far,
@@ -151,15 +163,23 @@ impl TimingLib {
     ) -> DelaySlew {
         let pa = self.arc(arc);
         if let DriverLoad::Pi { c_near, c_far, r } = load {
+            let bank = self.lut_bank.as_compiled();
+            let pair = super::nldm::Pair::from_ids(
+                &bank,
+                pa.delay[out.index()],
+                pa.slew[out.index()],
+                slew,
+            );
             let eval = |c| {
                 let x = [slew, c, axis3];
                 (
                     self.lut_bank
                         .eval_tracked(pa.delay[out.index()], x, tracker),
                     self.lut_bank.eval_tracked(pa.slew[out.index()], x, tracker),
+                    pair.as_ref().map(|p| p.lookup_with_slope(c).2),
                 )
             };
-            return match super::driver::pi_response(
+            return match super::driver::with_derivative(
                 rusteda_compute::rc::Pi {
                     near: c_near,
                     far: c_far,
@@ -168,7 +188,10 @@ impl TimingLib {
                 self.cells[pa.cell].thresholds.rc(out == Tr::Fall),
                 eval,
             ) {
-                Ok((delay, slew, _)) => DelaySlew { delay, slew },
+                Ok(p) => DelaySlew {
+                    delay: p.delay,
+                    slew: p.slew,
+                },
                 Err(_) => DelaySlew {
                     delay: f64::NAN,
                     slew: f64::NAN,

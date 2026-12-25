@@ -58,7 +58,15 @@ fn setup_corner<'l>(
     constraints: &CompiledConstraints,
     options: &AnalysisOptions,
 ) -> Result<CornerSetup<'l>, Diag> {
-    let wires = wire_corner(corner_name, corner_libs, lib, netview, constraints, options)?;
+    let wires = wire_corner(
+        corner_name,
+        corner_libs,
+        lib,
+        netview,
+        constraints,
+        options,
+        None,
+    )?;
     let prep = prepare_corner(
         corner_id,
         corner_name,
@@ -101,6 +109,7 @@ pub(super) fn wire_corner(
     netview: &NetlistView<'_>,
     constraints: &CompiledConstraints,
     options: &AnalysisOptions,
+    shared: Option<&crate::engine::delay::spef::SharedIndex<'_>>,
 ) -> Result<CornerWires, Diag> {
     let netlist = netview.frozen();
     let mut diags = Vec::new();
@@ -167,6 +176,7 @@ pub(super) fn wire_corner(
             max,
             adjustments.as_ref(),
             input.cache.as_deref(),
+            shared,
         )?;
         if let Some(network) = network {
             let voltage = corner_libs
@@ -546,7 +556,15 @@ pub(super) fn start_corner(
 ) -> Result<CornerPrep, Diag> {
     let wires = match start.transpose()? {
         Some(wires) => wires,
-        None => wire_corner(corner_name, corner_libs, lib, netview, constraints, options)?,
+        None => wire_corner(
+            corner_name,
+            corner_libs,
+            lib,
+            netview,
+            constraints,
+            options,
+            None,
+        )?,
     };
     prepare_corner(
         corner_id,
@@ -871,49 +889,57 @@ pub(super) fn analyze_prepared_corner(
         latch_maps,
         lowered,
         mut diags,
-    } =
+    } = {
+        let starts = start_prepared_corner(&lib, netview, graph, constraints, prep)?;
+        // The scalar transition tables of the latch `D -> Q` arcs are added to the corner's own
+        // bank, which its lowered problem borrows, instead of to a copy of the whole bank.
+        let latch_tables = if graph
+            .arcs()
+            .iter()
+            .enumerate()
+            .any(|(i, a)| a.kind.is_latch_data() && !graph.is_arc_disabled(i))
         {
-            let starts = start_prepared_corner(&lib, netview, graph, constraints, prep)?;
-            // The scalar transition tables of the latch `D -> Q` arcs are added to the corner's own
-            // bank, which its lowered problem borrows, instead of to a copy of the whole bank.
-            let latch_tables = if graph
-                .arcs()
-                .iter()
-                .enumerate()
-                .any(|(i, a)| a.kind.is_latch_data() && !graph.is_arc_disabled(i))
-            {
-                add_latch_gq_slew_tables(
-                    graph,
-                    &starts.start_build.launch_slews,
-                    &mut Arc::make_mut(&mut lib).lut_bank,
-                )
-            } else {
-                LatchSlewTables::default()
-            };
-            lower_started_corner(
-                &lib,
-                netview,
+            add_latch_gq_slew_tables(
                 graph,
-                constraints,
-                options,
-                starts,
-                Some(&latch_tables),
-                // A table-only analysis of every node reads only the prepared arc values; a cone
-                // propagation compares the wire records with those of the earlier analysis.
-                keep_lowered != KeepLowered::ForTable || !matches!(propagation, Propagation::Full),
-                match propagation {
-                    Propagation::Full => None,
-                    Propagation::Cone { prior, mapping } => prior
-                        .corners
-                        .get(corner_id.index())
-                        .map(|pc| lower::rc::reuse::Prior {
-                            graph: prior.graph,
-                            lowered: pc.lowered,
-                            mapping,
-                        }),
-                },
-            )?
+                &starts.start_build.launch_slews,
+                &mut Arc::make_mut(&mut lib).lut_bank,
+            )
+        } else {
+            LatchSlewTables::default()
         };
+        lower_started_corner(
+            &lib,
+            netview,
+            graph,
+            constraints,
+            options,
+            starts,
+            Some(&latch_tables),
+            // Full propagation reads only the prepared arc values. Keep
+            // wire records only for a retained lowering or comparisons
+            // against a previous lowering.
+            keep_lowered == KeepLowered::Full || !matches!(propagation, Propagation::Full),
+            match propagation {
+                Propagation::Full => None,
+                Propagation::Refresh { prior, mapping }
+                | Propagation::Cone { prior, mapping }
+                | Propagation::Rebind { prior, mapping, .. } => prior
+                    .corners
+                    .get(corner_id.index())
+                    .map(|pc| lower::rc::reuse::Prior {
+                        graph: prior.graph,
+                        lowered: pc.lowered,
+                        mapping,
+                        live: match propagation {
+                            Propagation::Rebind {
+                                session, corners, ..
+                            } => session.wave_view(corner_id.index(), corners, &lib),
+                            _ => None,
+                        },
+                    }),
+            },
+        )?
+    };
     clock.finish();
     let relations = RelationTable::new();
     let mut range_tracker = RangeTracker::new();
@@ -932,7 +958,7 @@ pub(super) fn analyze_prepared_corner(
         },
     )?;
     let propagated = match propagation {
-        Propagation::Full => {
+        Propagation::Full | Propagation::Refresh { .. } | Propagation::Rebind { .. } => {
             let res = match lowered.propagate(prop_backend, prop_precision, ctx) {
                 Ok(res) => res,
                 Err(_)

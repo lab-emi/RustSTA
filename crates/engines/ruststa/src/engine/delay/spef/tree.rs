@@ -116,6 +116,51 @@ pub(super) fn reduce(
     {
         return Err(error("invalid RC capacitance state"));
     }
+    // A single, positive branch needs no union-find, adjacency or BFS.
+    // Keep the moment products in exactly the general tree's order, even
+    // when an intermediate overflows or one of the pin caps is zero.
+    if n == 2
+        && let [edge] = net.resistors.as_slice()
+        && edge.a != edge.b
+        && edge.a < 2
+        && edge.b < 2
+        && edge.kohm > 0.
+    {
+        let r = edge.kohm;
+        let root = driver as usize;
+        let load = 1 - root;
+        let mut pi = [Pi::default(); 4];
+        let mut delays = vec![[0.; 4]; 2];
+        for (k, p) in pi.iter_mut().enumerate() {
+            let a = 0. + caps[load][k];
+            let total = (0. + caps[root][k]) + a;
+            let b = r * a * a;
+            let c = r * r * a * a * a;
+            if !total.is_finite() || !(2. * r * a).is_finite() || !b.is_finite() || !c.is_finite() {
+                // Preserve the full tree's error precedence.
+                return reduce_general(net, driver, caps, budget);
+            }
+            *p = pi_from_moments(total, b, c)?;
+            delays[load][k] = r * a;
+        }
+        return Ok(Reduced {
+            delays,
+            pi,
+            detached: Vec::new(),
+            loops: 0,
+            shorted: 0,
+        });
+    }
+    reduce_general(net, driver, caps, budget)
+}
+
+fn reduce_general(
+    net: &Net,
+    driver: u32,
+    caps: &[[f64; 4]],
+    budget: Budget,
+) -> Result<Reduced, Diag> {
+    let n = net.nodes.len();
     let mut parent: Vec<usize> = (0..n).collect();
     let mut rank = vec![0u8; n];
     for edge in &net.resistors {

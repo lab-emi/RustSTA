@@ -21,7 +21,6 @@ use rusteda_core::diag::Severity;
 use rusteda_core::job::{Ctx, Diag, Event};
 use rusteda_core::liberty::Library;
 use rusteda_core::netlist::FrozenNetlist;
-use rusteda_formats::sdc::AnalysisType;
 
 use crate::engine::delay::load::{NetLoadOverrides, NetLoads};
 use crate::engine::delay::lut::RangeTracker;
@@ -29,7 +28,7 @@ use crate::engine::delay::wire::{Ideal, ResolvedWireModel, WireloadConfig};
 use crate::engine::graph::TimingGraph;
 use crate::engine::graph::constants::ConstantPropagation;
 use crate::engine::incr::{NodeMapping, PriorAnalysis, into_owned_lowered, propagate_forward_cone};
-use crate::engine::input::constr::{CompiledConstraints, CornerLibs, ExceptionKind};
+use crate::engine::input::constr::{CompiledConstraints, CornerLibs};
 use crate::engine::input::libview::TimingLib;
 use crate::engine::input::{NetTarget, NetlistView};
 use crate::engine::limits::{
@@ -38,7 +37,6 @@ use crate::engine::limits::{
 };
 use crate::engine::prop::backward::BackwardPass;
 use crate::engine::prop::checks::evaluate_all_checks;
-use crate::engine::prop::clocks::ClockModel;
 use crate::engine::prop::clocks::ideal::IdealClockModel;
 use crate::engine::prop::cppr::{CpprMode, ExactCppr};
 use crate::engine::prop::endpoints::{CornerEndpoints, EndpointRecord};
@@ -55,14 +53,14 @@ use crate::engine::prop::relation::RelationTable;
 use crate::engine::prop::starts::{DriveCellEffect, SeededStarts, build_start_rows};
 use crate::engine::prop::tags::{DEFAULT_TAG_BUDGET, TagTable};
 use crate::engine::scope::{
-    AnalysisScope, CornerSummary, ScopeCompleteness, ScopeExceptions, StaStatusValue, StaSummary,
-    UnconstrainedCounts,
+    AnalysisScope, CornerSummary, ScopeCompleteness, StaStatusValue, StaSummary,
 };
 use crate::engine::types::{An, CornerId, NetRow, NodeId, TagId, Tr};
 
 mod corners;
 mod electrical;
 mod loads;
+mod summary;
 pub use corners::lower_corners;
 use corners::{
     CornerRun, CornerWires, analyze_one_corner, analyze_prepared_corner, parasitic_state_bytes,
@@ -71,6 +69,7 @@ use corners::{
 use loads::{build_net_load_overrides, build_wireload_config};
 
 use electrical::check_max_transitions;
+use summary::{assemble_analysis, unmodelled_constraint_diags};
 
 /// Policy for selecting the interconnect wire model in [`AnalysisOptions`] (`STA-REQ-0122`,
 /// `STA-REQ-0125`).
@@ -306,6 +305,30 @@ impl AnalysisOptions {
 pub enum Propagation<'p> {
     /// Every node is evaluated (`Scope::All`).
     Full,
+    /// Full propagation and graph rebuilding. The waveform preparation may
+    /// take the output of a previous *complete* solve for a node only after
+    /// comparing all its electrical inputs and every source waveform bit.
+    /// No timing values or changed-node sets are read from the prior solve.
+    Refresh {
+        /// Immutable graph and lowered waveform cache of the last checkpoint.
+        prior: &'p PriorAnalysis<'p>,
+        /// Stable correspondence to checkpoint pins.
+        mapping: &'p NodeMapping,
+    },
+    /// Rebuild after a physical edit outside the incremental domain.
+    /// The live overlays are only waveform candidates. Every source,
+    /// arc and electrical input is checked against the new binding.
+    /// Never use this mode for an independent verification checkpoint.
+    Rebind {
+        /// Checkpoint that owns the arc classes.
+        prior: &'p PriorAnalysis<'p>,
+        /// Stable correspondence to live pins, including new terminals.
+        mapping: &'p NodeMapping,
+        /// Committed physical data-path rows.
+        session: &'p crate::engine::incr::physical::PhysicalSession,
+        /// Committed corner data belonging to this session.
+        corners: &'p [CornerAnalysis],
+    },
     /// The values of an earlier analysis are carried over by `mapping`, and only the cone of the
     /// nodes whose inputs differ from that analysis is evaluated (`Scope::Cone`,
     /// `STA-REQ-0453`).
@@ -713,16 +736,6 @@ impl<'a> EngineAnalysis<'a> {
         // run at once), so that a parsed extraction shared by the corners, or released once
         // bound, is not kept while the first corners are analyzed. Each corner's result,
         // including an error, is taken where the corner-by-corner loop would compute it.
-        let wire = |(cl, tlib): (&CornerLibs<'_>, &Arc<TimingLib>)| {
-            Some(wire_corner(
-                cl.name,
-                cl.libs,
-                tlib,
-                &netview,
-                &constraints,
-                options,
-            ))
-        };
         let primary = screen.as_ref().map(|s| s.index);
         let mut screened = if let Some(screen) = screen {
             let i = screen.index;
@@ -755,10 +768,26 @@ impl<'a> EngineAnalysis<'a> {
             None
         };
         let mut starts: Vec<Option<Result<CornerWires, Diag>>> = if primary.is_none()
-            && matches!(propagation, Propagation::Full)
+            && !matches!(propagation, Propagation::Cone { .. })
             && !options.parasitics.is_empty()
         {
             let clock = PhaseClock::start(ctx, "bind_parasitics");
+            let shared = crate::engine::delay::spef::SharedIndex::prepare(
+                &options.parasitics,
+                &netview,
+                options.max_state_bytes,
+            );
+            let wire = |(cl, tlib): (&CornerLibs<'_>, &Arc<TimingLib>)| {
+                Some(wire_corner(
+                    cl.name,
+                    cl.libs,
+                    tlib,
+                    &netview,
+                    &constraints,
+                    options,
+                    shared.as_ref(),
+                ))
+            };
             let wired = if concurrent {
                 use rayon::prelude::*;
                 corners
@@ -770,6 +799,7 @@ impl<'a> EngineAnalysis<'a> {
             } else {
                 corners.iter().zip(&timing_libs).map(wire).collect()
             };
+            drop(shared);
             for input in &options.parasitics {
                 input.bound();
             }
@@ -1017,68 +1047,6 @@ impl<'a> EngineAnalysis<'a> {
     }
 }
 
-/// Warnings for constraint options that the analysis accepts but does not model, so that none is
-/// dropped silently (STA-REQ-0022): `-level_sensitive` input and output delays (`T0041`),
-/// `set_load -subtract_pin_load` (`T0042`) and minimum/maximum operating conditions (`T0043`).
-fn unmodelled_constraint_diags(
-    netview: &NetlistView<'_>,
-    constraints: &CompiledConstraints,
-) -> Vec<Diag> {
-    let mut diags = Vec::new();
-    for (cmd, delays) in [
-        ("set_input_delay", &constraints.input_delays),
-        ("set_output_delay", &constraints.output_delays),
-    ] {
-        for d in delays.iter().filter(|d| d.level_sensitive) {
-            diags.push(Diag::warning(
-                "T0041",
-                format!(
-                    "{cmd} -level_sensitive on '{}' is timed as an edge-triggered delay; \
-                     level-sensitive launch and capture are not analysed (STA-REQ-0022)",
-                    netview.node_name_str(d.node)
-                ),
-            ));
-        }
-    }
-    let port_loads = constraints
-        .port_loads
-        .values()
-        .filter(|l| l.subtract_pin_load)
-        .map(|l| netview.node_name_str(l.port).into_owned());
-    let net_loads = constraints
-        .net_loads
-        .values()
-        .filter(|l| l.subtract_pin_load)
-        .map(|l| netview.net_name_str(l.net).into_owned());
-    for name in port_loads.chain(net_loads) {
-        diags.push(Diag::warning(
-            "T0042",
-            format!(
-                "set_load -subtract_pin_load on '{name}' is applied as a plain load: the pin \
-                 loads of the net are not subtracted (STA-REQ-0022)"
-            ),
-        ));
-    }
-    for oc in &constraints.operating_conditions {
-        let min_max = oc.min.is_some()
-            || oc.max.is_some()
-            || oc.min_library.is_some()
-            || oc.max_library.is_some()
-            || matches!(
-                oc.analysis_type,
-                Some(AnalysisType::BcWc | AnalysisType::OnChipVariation)
-            );
-        if min_max {
-            diags.push(Diag::warning(
-                "T0043",
-                "set_operating_conditions with minimum and maximum conditions or libraries is \
-                 not applied: each corner is analysed with its own libraries (STA-REQ-0022)",
-            ));
-        }
-    }
-    diags
-}
-
 #[allow(clippy::type_complexity)]
 /// The wall time of one analysis phase, reported to the observer of `ctx` as `PhaseStarted` and
 /// `PhaseFinished` events (JOB-REQ-0003); without an observer it costs one clock read.
@@ -1212,82 +1180,4 @@ fn build_shared_and_libs<'a>(
     }
 
     Ok((netview, graph, timing_libs, constant, diags))
-}
-
-fn count_applied_exceptions(constraints: &CompiledConstraints) -> ScopeExceptions {
-    let mut exc = ScopeExceptions {
-        clock_groups: constraints.clock_groups.len() as u32,
-        ..ScopeExceptions::default()
-    };
-    for e in &constraints.exceptions {
-        match e.kind {
-            ExceptionKind::FalsePath { .. } => exc.false_path += 1,
-            ExceptionKind::MulticyclePath { .. } => exc.multicycle_path += 1,
-            ExceptionKind::MaxDelay { .. } => exc.max_delay += 1,
-            ExceptionKind::MinDelay { .. } => exc.min_delay += 1,
-        }
-    }
-    exc
-}
-
-fn assemble_analysis<'a>(
-    netview: NetlistView<'a>,
-    graph: TimingGraph,
-    constraints: CompiledConstraints,
-    corners: Vec<CornerAnalysis>,
-    diags: Vec<Diag>,
-) -> EngineAnalysis<'a> {
-    let first = &corners[0];
-    let wire_scope = first.wire_model.scope();
-    let corner_names: Vec<String> = corners.iter().map(|c| c.corner_name.clone()).collect();
-
-    let max_unanalyzed = corners
-        .iter()
-        .map(|c| c.unanalyzed_arcs as u32)
-        .max()
-        .unwrap_or(0);
-    let merged_unconstrained = corners
-        .iter()
-        .fold(UnconstrainedCounts::default(), |acc, c| {
-            acc.max_with(c.endpoints.unconstrained)
-        });
-    let completeness = ScopeCompleteness {
-        unanalyzed_arcs: max_unanalyzed,
-        unconstrained_endpoints: merged_unconstrained,
-    };
-
-    let scope = AnalysisScope {
-        corners: corner_names,
-        wire_model: wire_scope.wire_model.to_string(),
-        clock_model: first.clock_model.scope_name().to_string(),
-        cppr: if first.cppr_enabled { "exact" } else { "off" }.to_string(),
-        pocv: "none".to_string(),
-        crosstalk: if corners.iter().any(|c| !c.crosstalk.is_empty()) {
-            "miller"
-        } else {
-            "none"
-        }
-        .to_string(),
-        exceptions_applied: count_applied_exceptions(&constraints),
-        completeness,
-    };
-
-    let corner_summaries: Vec<CornerSummary> = corners
-        .iter()
-        .map(|c| c.endpoints.summary.clone())
-        .collect();
-    let sta_summary = StaSummary::from_corners(&corner_summaries);
-    let sta_status = StaStatusValue::compute(&sta_summary, &completeness);
-
-    EngineAnalysis {
-        netview,
-        graph,
-        constraints,
-        corners,
-        scope,
-        completeness,
-        sta_summary,
-        sta_status,
-        diags,
-    }
 }

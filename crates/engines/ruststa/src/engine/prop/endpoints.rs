@@ -130,7 +130,7 @@ impl PathGroupSummary {
 /// copied all of them once more (`STA-REQ-0225`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EndpointMap {
-    records: Vec<EndpointRecord>,
+    pub(crate) records: Vec<EndpointRecord>,
 }
 
 impl EndpointMap {
@@ -565,7 +565,7 @@ impl CornerEndpoints {
     }
 }
 
-fn keep_worse(slot: &mut Option<SlackRecord>, cand: &SlackRecord) {
+pub(crate) fn keep_worse(slot: &mut Option<SlackRecord>, cand: &SlackRecord) {
     match slot {
         Some(prev) if prev.slack <= cand.slack => {}
         _ => *slot = Some(cand.clone()),

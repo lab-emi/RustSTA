@@ -8,6 +8,32 @@
 //! components without a resistive path to the driver join it (STA-REQ-0731).
 
 mod cache;
+
+/// Reuse the full binder’s moment reduction for an already identified, loaded ECO tree.
+pub(crate) fn reduce_edit(
+    net: &format::Net,
+    root: u32,
+    caps: &[[f64; 4]],
+    bytes: u64,
+) -> Result<([DriverLoad; 4], Vec<[f64; 4]>), Diag> {
+    let reduced = tree::reduce(
+        net,
+        root,
+        caps,
+        tree::Budget {
+            bytes,
+            work: bytes.saturating_mul(8),
+        },
+    )?;
+    Ok((
+        reduced.pi.map(|p| DriverLoad::Pi {
+            c_near: p.near,
+            r: p.resistance,
+            c_far: p.far,
+        }),
+        reduced.delays,
+    ))
+}
 pub use cache::ReductionCache;
 mod mesh;
 mod tree;
@@ -21,7 +47,7 @@ use crate::engine::types::{An, DelaySlew, NetRow, NodeId, Tr};
 use rustc_hash::FxHashMap;
 use rusteda_core::diag::Diag;
 use rusteda_core::liberty::Direction;
-use rusteda_core::names::escape_segment;
+
 use rusteda_formats::spef as format;
 use std::collections::BTreeMap;
 
@@ -148,10 +174,10 @@ impl PartialEq for ParasiticInput {
 /// Bound per-net wire capacitance and per-load, transition/bound Elmore delay.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spef {
-    wire_cap_pf: Vec<f64>,
-    delay_ns: Vec<[f64; 4]>,
-    pi_loads: Vec<[DriverLoad; 4]>,
-    primary: Vec<bool>,
+    pub(crate) wire_cap_pf: Vec<f64>,
+    pub(crate) delay_ns: Vec<[f64; 4]>,
+    pub(crate) pi_loads: Vec<[DriverLoad; 4]>,
+    pub(crate) primary: Vec<bool>,
     thresholds: crate::engine::input::libview::CornerThresholds,
     topology: RcTopology,
 }
@@ -229,33 +255,141 @@ pub(super) fn error(message: impl Into<String>) -> Diag {
 
 /// Convert format dividers/escapes to the database's canonical hierarchy syntax.
 pub(super) fn canonical(raw: &str, source: &format::Spef, pin: bool) -> String {
-    let mut out = String::new();
-    let mut segment = String::new();
-    let mut escaped = false;
-    for c in raw.chars() {
-        if escaped {
-            segment.push(c);
-            escaped = false;
-            continue;
-        }
-        if c == '\\' {
-            escaped = true;
-            continue;
-        }
-        if c == source.divider || pin && c == source.delimiter {
-            out.push_str(&escape_segment(&segment));
-            out.push('/');
-            segment.clear();
-        } else if c == source.bus_delimiter.0 {
-            segment.push('[');
-        } else if c == source.bus_delimiter.1 {
-            segment.push(']');
-        } else {
-            segment.push(c);
-        }
-    }
-    out.push_str(&escape_segment(&segment));
+    let mut out = String::with_capacity(raw.len());
+    canonical_into(raw, source, pin, &mut out);
     out
+}
+
+// Stream decoded segments directly into a reusable connection-name buffer.
+// Only hierarchy separators are emitted without database escaping.
+fn canonical_into(raw: &str, source: &format::Spef, pin: bool, out: &mut String) {
+    out.clear();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        let c = if c == '\\' {
+            let Some(literal) = chars.next() else {
+                break;
+            };
+            literal
+        } else if c == source.divider || pin && c == source.delimiter {
+            out.push('/');
+            continue;
+        } else if c == source.bus_delimiter.0 {
+            '['
+        } else if c == source.bus_delimiter.1 {
+            ']'
+        } else {
+            c
+        };
+        if matches!(c, '/' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+}
+
+// Only the immutable extraction and netlist names are corner-independent.
+// The index is scoped to one analysis, including eager-release inputs.
+// Preserve error order by reporting a failed index at the original bind.
+pub(crate) struct SharedIndex<'a> {
+    source: std::sync::Arc<format::Spef>,
+    index: Result<Names<'a>, Diag>,
+}
+
+impl<'a> SharedIndex<'a> {
+    pub(crate) fn prepare(
+        inputs: &[std::sync::Arc<ParasiticInput>],
+        view: &NetlistView<'a>,
+        max_state_bytes: u64,
+    ) -> Option<Self> {
+        if inputs.len() < 2 {
+            return None;
+        }
+        let source = inputs[0].data()?;
+        if !inputs[1..].iter().all(|other| {
+            other
+                .data()
+                .is_some_and(|s| std::sync::Arc::ptr_eq(&s, &source))
+        }) {
+            return None;
+        }
+        let index = Names::new(&source, view, max_state_bytes);
+        Some(Self { source, index })
+    }
+}
+
+struct Names<'a> {
+    nodes: FxHashMap<std::borrow::Cow<'a, str>, NodeId>,
+    nets: FxHashMap<std::borrow::Cow<'a, str>, NetRow>,
+    estimate: u64,
+}
+
+impl<'a> Names<'a> {
+    fn new(
+        source: &format::Spef,
+        view: &NetlistView<'a>,
+        max_state_bytes: u64,
+    ) -> Result<Self, Diag> {
+        let estimate = source
+            .estimated_state_bytes()
+            .saturating_add(view.num_nodes() as u64 * 256)
+            .saturating_add(view.num_nets() as u64 * 160);
+        if estimate > max_state_bytes {
+            return Err(error(format!(
+                "RC state budget exceeded: estimated {estimate} bytes > {max_state_bytes}"
+            )));
+        }
+        let validate = || {
+            source
+                .validate(format::Limits::absolute_max())
+                .map_err(|e| error(e.to_string()))?;
+            if source.design != view.module_name() {
+                return Err(error(format!(
+                    "SPEF design {} differs from {}",
+                    source.design,
+                    view.module_name()
+                )));
+            }
+            Ok::<(), Diag>(())
+        };
+        let node_names = || {
+            let mut nodes =
+                FxHashMap::with_capacity_and_hasher(view.num_nodes(), Default::default());
+            for i in 0..view.num_nodes() {
+                let node = NodeId(i as u32);
+                if nodes.insert(view.node_name_str(node), node).is_some() {
+                    return Err(error("ambiguous canonical connection name in netlist"));
+                }
+            }
+            Ok(nodes)
+        };
+        let net_names = || {
+            let mut nets = FxHashMap::with_capacity_and_hasher(view.num_nets(), Default::default());
+            for i in 0..view.num_nets() {
+                let row = NetRow(i as u32);
+                if let NetTarget::Net(rep) = view.resolve_net(row) {
+                    if let Some(old) = nets.insert(view.net_name_str(row), rep)
+                        && old != rep
+                    {
+                        return Err(error("ambiguous canonical net name in netlist"));
+                    }
+                }
+            }
+            Ok(nets)
+        };
+        let (valid, (nodes, nets)) = if view.num_nodes() >= 512 && rayon::current_num_threads() > 1
+        {
+            rayon::join(validate, || rayon::join(node_names, net_names))
+        } else {
+            (validate(), (node_names(), net_names()))
+        };
+        valid?;
+        Ok(Self {
+            nodes: nodes?,
+            nets: nets?,
+            estimate,
+        })
+    }
 }
 
 impl Spef {
@@ -278,9 +412,19 @@ impl Spef {
         max_state_bytes: u64,
         adjustments: Option<&CapAdjustments>,
     ) -> Result<Self, Diag> {
-        Self::bind_cached(source, view, lib, loads, max_state_bytes, adjustments, None)
+        Self::bind_cached(
+            source,
+            view,
+            lib,
+            loads,
+            max_state_bytes,
+            adjustments,
+            None,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn bind_cached(
         source: &format::Spef,
         view: &NetlistView<'_>,
@@ -289,26 +433,19 @@ impl Spef {
         max_state_bytes: u64,
         adjustments: Option<&CapAdjustments>,
         cache: Option<&ReductionCache>,
+        shared: Option<&SharedIndex<'_>>,
     ) -> Result<Self, Diag> {
-        let estimate = source
-            .estimated_state_bytes()
-            .saturating_add(view.num_nodes() as u64 * 256)
-            .saturating_add(view.num_nets() as u64 * 160);
-        if estimate > max_state_bytes {
-            return Err(error(format!(
-                "RC state budget exceeded: estimated {estimate} bytes > {max_state_bytes}"
-            )));
-        }
-        source
-            .validate(format::Limits::absolute_max())
-            .map_err(|e| error(e.to_string()))?;
-        if source.design != view.module_name() {
-            return Err(error(format!(
-                "SPEF design {} differs from {}",
-                source.design,
-                view.module_name()
-            )));
-        }
+        let owned;
+        let names = match shared.filter(|s| std::ptr::eq(source, s.source.as_ref())) {
+            Some(shared) => shared.index.as_ref().map_err(Clone::clone)?,
+            None => {
+                owned = Names::new(source, view, max_state_bytes)?;
+                &owned
+            }
+        };
+        let estimate = names.estimate;
+        let nodes = &names.nodes;
+        let nets = &names.nets;
         // Cap cache memory independently of input churn. Binding always
         // validates connectivity and computes the actual loaded caps.
         let mut cache = cache.filter(|_| estimate <= max_state_bytes / 2).map(|c| {
@@ -317,27 +454,6 @@ impl Spef {
         });
         if let Some(entries) = &mut cache {
             entries.resize_with(source.nets.len(), || None);
-        }
-        let mut nodes = FxHashMap::with_capacity_and_hasher(view.num_nodes(), Default::default());
-        for i in 0..view.num_nodes() {
-            let node = NodeId(i as u32);
-            if nodes
-                .insert(view.node_name(node).to_string(), node)
-                .is_some()
-            {
-                return Err(error("ambiguous canonical connection name in netlist"));
-            }
-        }
-        let mut nets = FxHashMap::with_capacity_and_hasher(view.num_nets(), Default::default());
-        for i in 0..view.num_nets() {
-            let row = NetRow(i as u32);
-            if let NetTarget::Net(rep) = view.resolve_net(row) {
-                if let Some(old) = nets.insert(view.net_name(row).to_string(), rep)
-                    && old != rep
-                {
-                    return Err(error("ambiguous canonical net name in netlist"));
-                }
-            }
         }
         let mut result = Self {
             wire_cap_pf: vec![0.0; view.num_nets()],
@@ -356,16 +472,32 @@ impl Spef {
         let mut annotated = vec![false; view.num_nets()];
         let mut seen = vec![false; view.num_nodes()];
         let pin_map = map_netlist_cell_pins(view.frozen(), lib);
-        for (i, net) in source.nets.iter().enumerate() {
-            let name = canonical(&net.name, source, false);
+        struct Bound {
+            row: NetRow,
+            connections: Vec<(NodeId, u32)>,
+            reduced: tree::Reduced,
+        }
+        let bind = |net: &format::Net,
+                    slot: Option<&mut Option<cache::Entry>>,
+                    budget: tree::Budget|
+         -> Result<Bound, Diag> {
+            let mut connection_name = String::new();
+            // The common slash/bracket syntax already is the canonical
+            // net syntax, except for quoted characters. Avoid allocating
+            // a String just to look up an unchanged identifier.
+            let decoded;
+            let name = if source.divider == '/'
+                && source.bus_delimiter == ('[', ']')
+                && !net.name.as_bytes().contains(&b'\\')
+            {
+                net.name.as_str()
+            } else {
+                decoded = canonical(&net.name, source, false);
+                &decoded
+            };
             let row = *nets
-                .get(&name)
+                .get(name)
                 .ok_or_else(|| error(format!("SPEF net {} is absent from netlist", net.name)))?;
-            if std::mem::replace(&mut annotated[row.index()], true) {
-                return Err(error(format!(
-                    "duplicate extraction for aliased net {name}"
-                )));
-            }
             let drivers = view.drivers(row);
             if drivers.len() != 1 {
                 return Err(error(format!("SPEF net {name} needs exactly one driver")));
@@ -391,13 +523,11 @@ impl Spef {
             let mut root = None;
             for conn in &net.connections {
                 let rc_name = net.nodes.name(conn.node as usize);
-                let name = canonical(rc_name, source, !conn.port);
-                let id = *nodes.get(&name).ok_or_else(|| {
+                canonical_into(rc_name, source, !conn.port, &mut connection_name);
+                let name = connection_name.as_str();
+                let id = *nodes.get(name).ok_or_else(|| {
                     error(format!("SPEF connection {rc_name} is absent from netlist"))
                 })?;
-                if std::mem::replace(&mut seen[id.index()], true) {
-                    return Err(error(format!("duplicate physical connection {name}")));
-                }
                 if view.node_net(id) != NetTarget::Net(row) {
                     return Err(error(format!(
                         "SPEF connection {name} belongs to another net"
@@ -440,12 +570,6 @@ impl Spef {
                 }
                 connections.push((id, conn.node));
             }
-            let loads_on_net = view.loads(row);
-            if connections.len() != drivers.len() + loads_on_net.len()
-                || !drivers.iter().chain(loads_on_net).all(|n| seen[n.index()])
-            {
-                return Err(error(format!("incomplete SPEF connections for net {name}")));
-            }
             let root = root.ok_or_else(|| error(format!("SPEF driver absent for {name}")))?;
             // Net load directives have no physical location: pin load is placed at the root.
             // A wire-load override would replace extracted semantics and is rejected.
@@ -464,18 +588,52 @@ impl Spef {
                     }
                 }
             }
-            let reduced = cache::reduce(
-                net,
-                root,
-                caps,
-                budget,
-                cache.as_mut().map(|entries| &mut entries[i]),
-            )?;
+            let reduced = cache::reduce(net, root, caps, budget, slot)?;
+            Ok(Bound {
+                row,
+                connections,
+                reduced,
+            })
+        };
+        // Reductions are independent. Publish their diagnostics, coverage,
+        // floating point totals and first failing net in source order.
+        let mut publish = |net: &format::Net,
+                           Bound {
+                               row,
+                               connections,
+                               reduced,
+                           }: Bound|
+         -> Result<(), Diag> {
+            let drivers = view.drivers(row);
+            let name = || canonical(&net.name, source, false);
+            if std::mem::replace(&mut annotated[row.index()], true) {
+                return Err(error(format!(
+                    "duplicate extraction for aliased net {}",
+                    name()
+                )));
+            }
+            for &(id, _) in &connections {
+                if std::mem::replace(&mut seen[id.index()], true) {
+                    return Err(error(format!(
+                        "duplicate physical connection {}",
+                        view.node_name(id)
+                    )));
+                }
+            }
+            let loads_on_net = view.loads(row);
+            if connections.len() != drivers.len() + loads_on_net.len()
+                || !drivers.iter().chain(loads_on_net).all(|n| seen[n.index()])
+            {
+                return Err(error(format!(
+                    "incomplete SPEF connections for net {}",
+                    name()
+                )));
+            }
             let topology = &mut result.topology;
             if reduced.loops > 0 {
                 topology.mesh_nets += 1;
                 topology.loops += reduced.loops;
-                topology.first_mesh.get_or_insert_with(|| name.clone());
+                topology.first_mesh.get_or_insert_with(name);
             }
             topology.shorted_resistors += reduced.shorted;
             if !reduced.detached.is_empty() {
@@ -513,6 +671,7 @@ impl Spef {
                     if total > named {
                         groups.push(format!("{} more node(s)", total - named));
                     }
+                    let name = name();
                     topology.first_detached = Some(format!(
                         "net {name} ({} component(s)): {}",
                         reduced.detached.len(),
@@ -533,6 +692,52 @@ impl Spef {
             }
             // Add wire capacitance once on the canonical row, before alias aggregation.
             result.wire_cap_pf[row.index()] = net.nodes.caps().iter().sum();
+            Ok(())
+        };
+        let workers = rayon::current_num_threads();
+        if workers == 1 || source.nets.len() < 512 || estimate > max_state_bytes / 4 {
+            for (i, net) in source.nets.iter().enumerate() {
+                publish(
+                    net,
+                    bind(net, cache.as_mut().map(|entries| &mut entries[i]), budget)?,
+                )?;
+            }
+        } else {
+            use rayon::prelude::*;
+            // Divide mesh scratch across workers. An individual mesh that
+            // needs more is retried in order with the full serial budget.
+            let shared = tree::Budget {
+                bytes: budget.bytes / (workers as u64),
+                ..budget
+            };
+            const CHUNK: usize = 4096;
+            for (k, chunk) in source.nets.chunks(CHUNK).enumerate() {
+                let first = k * CHUNK;
+                let bound: Vec<_> = if let Some(entries) = &mut cache {
+                    chunk
+                        .par_iter()
+                        .zip(&mut entries[first..first + chunk.len()])
+                        .with_min_len(48)
+                        .map(|(net, slot)| bind(net, Some(slot), shared))
+                        .collect()
+                } else {
+                    chunk
+                        .par_iter()
+                        .with_min_len(48)
+                        .map(|net| bind(net, None, shared))
+                        .collect()
+                };
+                for (i, (net, row)) in chunk.iter().zip(bound).enumerate() {
+                    let row = row.or_else(|_| {
+                        bind(
+                            net,
+                            cache.as_mut().map(|entries| &mut entries[first + i]),
+                            budget,
+                        )
+                    })?;
+                    publish(net, row)?;
+                }
+            }
         }
         for &net in view.canonical_nets() {
             if !view.drivers(net).is_empty()

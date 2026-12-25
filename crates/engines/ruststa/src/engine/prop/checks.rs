@@ -156,15 +156,59 @@ pub fn evaluate_all_checks<C: Cppr>(
     prop_res: &impl NodeValues,
     range_tracker: &mut crate::engine::delay::lut::RangeTracker,
 ) -> Result<Vec<SlackRecord>, Diag> {
+    let cell_map = map_cells(netview, lib)?;
+    let selected = graph.checks().iter().enumerate().filter_map(|(i, ch)| {
+        if graph.is_check_disabled(i)
+            || is_check_disabled(netview, ch, &constraints.disabled_timing)
+        {
+            return None;
+        }
+        let row = netview.frozen().instances[ch.inst as usize].cell as usize;
+        Some((i, cell_map[row]))
+    });
+    evaluate_selected_checks(
+        selected,
+        None,
+        true,
+        graph,
+        lib,
+        constraints,
+        clock_model,
+        cppr_model,
+        tags,
+        exceptions,
+        gating_sites,
+        prop_res,
+        range_tracker,
+    )
+}
+
+/// Evaluate just the indexed checks whose data-pin waveform or arrival changed.
+/// Cell references are resolved when the persistent graph is first constructed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_selected_checks<'c, C: Cppr>(
+    selected: impl Iterator<Item = (usize, &'c TimingCell)>,
+    output_nodes: Option<&rustc_hash::FxHashSet<NodeId>>,
+    with_latches: bool,
+    graph: &TimingGraph,
+    lib: &TimingLib,
+    constraints: &CompiledConstraints,
+    clock_model: &IdealClockModel,
+    cppr_model: &C,
+    tags: &TagTable,
+    exceptions: &mut ExceptionContext,
+    gating_sites: &[ClockGatingSite],
+    prop_res: &impl NodeValues,
+    range_tracker: &mut crate::engine::delay::lut::RangeTracker,
+) -> Result<Vec<SlackRecord>, Diag> {
     let mut records = Vec::new();
     if tags.is_empty() {
         return Ok(records);
     }
 
-    let cell_map = map_cells(netview, lib)?;
     let mut rel_table = RelationTable::new();
     let g_checks = graph.checks();
-    let g_arcs = graph.arcs();
+    let g_arcs = if with_latches { graph.arcs() } else { &[] };
     // The latch data arcs of each instance, `(setup check, source, destination)` in arc order,
     // so that a check finds its latch arcs without a scan of every arc.
     let mut latch_arcs: FxHashMap<u32, Vec<(u32, NodeId, NodeId)>> = FxHashMap::default();
@@ -181,16 +225,8 @@ pub fn evaluate_all_checks<C: Cppr>(
     }
 
     // 1. Sequential setup, hold, recovery, removal, and latch data checks (`graph.checks()`).
-    for (check_idx, ch) in g_checks.iter().enumerate() {
-        // A check that a false `when`, a constant or case analysis disables is not timed even
-        // where arrivals reach its pins (`STA-REQ-0155`, `STA-REQ-0163`).
-        if graph.is_check_disabled(check_idx)
-            || is_check_disabled(netview, ch, &constraints.disabled_timing)
-        {
-            continue;
-        }
-        let cell_row = netview.frozen().instances[ch.inst as usize].cell as usize;
-        let tc = cell_map[cell_row];
+    for (check_idx, tc) in selected {
+        let ch = &g_checks[check_idx];
         let Some(cell_check) = tc.checks.get(ch.lib_arc.index()) else {
             continue;
         };
@@ -549,7 +585,9 @@ pub fn evaluate_all_checks<C: Cppr>(
     // A one-sided `-max` or `-min` output delay evaluates only the specified check side (`Setup`
     // for `-max`, `Hold` for `-min`).
     for d in &constraints.output_delays {
-        if d.node.index() >= graph.num_nodes() {
+        if d.node.index() >= graph.num_nodes()
+            || output_nodes.is_some_and(|nodes| !nodes.contains(&d.node))
+        {
             continue;
         }
         let Some(capture_clock) = d.clock else {

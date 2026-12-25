@@ -21,6 +21,8 @@ pub mod driver;
 pub mod gate;
 pub mod load;
 pub mod lut;
+pub(crate) mod nldm;
+pub(crate) mod rc_fast;
 pub mod spef;
 pub mod wire;
 pub mod wire_tree;

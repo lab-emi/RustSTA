@@ -15,6 +15,7 @@
 //! or a transition faster than the step response of the resistance into the load, make the pi a
 //! lumped load too (`STA-REQ-0735`).
 
+use super::rc_fast::{self, Sample};
 use rusteda_compute::ComputeError;
 use rusteda_compute::rc::{self, Pi, Thresholds};
 
@@ -56,6 +57,31 @@ pub fn pi_drive(
     t: Thresholds,
     mut eval: impl FnMut(f64) -> (f64, f64),
 ) -> Result<PiDrive, ComputeError> {
+    with_derivative(pi, t, |c| {
+        let (delay, slew) = eval(c);
+        (delay, slew, None)
+    })
+}
+
+pub(crate) fn with_derivative(
+    pi: Pi,
+    t: Thresholds,
+    mut eval: impl FnMut(f64) -> Sample,
+) -> Result<PiDrive, ComputeError> {
+    let (lumped, res, slope) = sensitivity(pi, t, &mut eval)?;
+    if pi.resistance < LUMPED_RESISTANCE_RATIO * res && lumped.slew > 0.0 {
+        return Ok(lumped);
+    }
+    fit(pi, t, res, lumped, slope, eval)
+}
+
+/// Evaluate the two load points once, before looking up an expensive
+/// charge fit. A lumped driver needs no iteration or memoization.
+pub(crate) fn sensitivity(
+    pi: Pi,
+    t: Thresholds,
+    mut eval: impl FnMut(f64) -> Sample,
+) -> Result<(PiDrive, f64, Option<f64>), ComputeError> {
     pi.validate()?;
     t.validate()?;
     if t.output <= t.lower || t.output >= t.upper {
@@ -64,11 +90,15 @@ pub fn pi_drive(
         ));
     }
     let total = pi.total();
-    let (d0, s0) = eval(total);
+    let (d0, s0, slope) = eval(total);
     if !d0.is_finite() || !s0.is_finite() {
         return Err(ComputeError::Invalid("RC NLDM nonfinite".into()));
     }
-    let sensitivity = (eval(total + SENSITIVITY_STEP_PF).0 - d0) / SENSITIVITY_STEP_PF;
+    let (next, slew, _) = eval(total + SENSITIVITY_STEP_PF);
+    if !next.is_finite() || !slew.is_finite() {
+        return Err(ComputeError::Invalid("RC NLDM nonfinite".into()));
+    }
+    let sensitivity = (next - d0) / SENSITIVITY_STEP_PF;
     let res = sensitivity.max(0.0) * (-(1.0 - t.output).ln());
     let lumped = PiDrive {
         delay: d0,
@@ -77,11 +107,30 @@ pub fn pi_drive(
         drive: None,
         root_crossing: None,
     };
-    if pi.resistance < LUMPED_RESISTANCE_RATIO * res && s0 > 0.0 {
-        return Ok(lumped);
-    }
-    let r = match rc::charge::gate(pi, t, res, &mut eval) {
-        Ok(r) => r,
+    Ok((lumped, res, slope))
+}
+
+pub(crate) fn fit(
+    pi: Pi,
+    t: Thresholds,
+    res: f64,
+    lumped: PiDrive,
+    slope: Option<f64>,
+    mut eval: impl FnMut(f64) -> Sample,
+) -> Result<PiDrive, ComputeError> {
+    let s0 = lumped.slew;
+    let initial = (lumped.delay, s0, slope);
+    // A nonfinite lookup is a malformed table, even when it occurs
+    // inside the passive interval after both sensitivity probes succeeded.
+    let mut invalid_table = false;
+    let checked = |cap| {
+        let v = eval(cap);
+        invalid_table |= !v.0.is_finite() || !v.1.is_finite();
+        v
+    };
+    let r = match rc_fast::solve(pi, t, res, initial, rc::charge::Budget::default(), checked) {
+        Ok(r) => r.response,
+        Err(e) if invalid_table => return Err(e),
         // The pi and the trip points are valid, so the tables describe no finite-ramp Thevenin
         // driver into this pi (`STA-REQ-0735`).
         Err(_) if s0 > 0.0 => return Ok(lumped),

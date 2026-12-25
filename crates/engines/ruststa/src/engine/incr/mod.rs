@@ -22,6 +22,7 @@ pub mod cone;
 pub mod diff;
 pub mod edit;
 pub mod named;
+pub mod physical;
 pub mod session;
 pub mod update;
 mod verify;
