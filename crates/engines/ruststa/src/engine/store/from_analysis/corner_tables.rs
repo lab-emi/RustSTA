@@ -98,6 +98,7 @@ pub(super) fn compute_corner_backward_pass(
             analysis.constraints.timing_derate,
             None,
             false,
+            None,
         )
         .expect("the lowering of a validated analysis is deterministic");
         bp.propagate(analysis.graph, &lowered, &values);

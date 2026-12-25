@@ -514,6 +514,7 @@ pub fn lower_corner_with_derates<'l>(
         derates,
         latch_tables,
         wire_records,
+        None,
     )
 }
 
@@ -533,6 +534,7 @@ pub(crate) fn lower_corner_with_models<'l>(
     derates: crate::engine::delay::derate::TimingDerate,
     latch_tables: Option<&LatchSlewTables>,
     wire_records: bool,
+    prior: Option<super::lower::rc::reuse::Prior<'_>>,
 ) -> Result<LoweredCorner<'l>, Diag> {
     let mut lowered =
         LoweredCorner::lower(netview, graph, lib, net_loads, ntags, starts, latch_maps)?;
@@ -541,7 +543,16 @@ pub(crate) fn lower_corner_with_models<'l>(
     lowered.start_ccs_drives = ccs_drives.clone();
     lowered.derates = derates;
     if wire_records {
-        lowered.set_wire_model(graph, netview, wire_model, lib, max_state_bytes)?;
+        super::lower::rc::prepare(
+            &mut lowered,
+            graph,
+            netview,
+            wire_model,
+            lib,
+            max_state_bytes,
+            true,
+            prior,
+        )?;
     } else {
         lowered.set_wire_values(graph, netview, wire_model, lib, max_state_bytes)?;
     }

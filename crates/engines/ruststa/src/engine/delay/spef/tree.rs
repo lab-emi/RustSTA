@@ -9,6 +9,7 @@ use super::mesh;
 use rusteda_compute::rc::Pi;
 use rusteda_core::diag::Diag;
 
+#[derive(Debug, Clone)]
 pub(super) struct Reduced {
     pub delays: Vec<[f64; 4]>,
     pub pi: [Pi; 4],

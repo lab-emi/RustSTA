@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use rustc_hash::FxHashMap;
 
-mod rc;
+pub(crate) mod rc;
 mod schedule;
 mod slew_only;
 mod start_builder;
@@ -194,6 +194,9 @@ pub struct LoweredCorner<'a> {
     /// prepared transition, when a cell arc into a pi load outside the lumped regime set it
     /// (empty without RC preparation; `STA-REQ-0729`).
     pub drives: Vec<[Option<(f64, f64)>; 4]>,
+    /// Number of nodes evaluated by the RC waveform preparation.
+    pub rc_evaluated: usize,
+    pub(crate) rc_cache: rc::reuse::Cache,
     /// The driver waveforms of the start transitions at sequential outputs (`STA-REQ-0729`).
     pub start_drives: FxHashMap<NodeId, [Option<(f64, f64)>; 4]>,
     /// CCS waveforms of sequential startpoints, keyed by output pin and lane.
@@ -325,6 +328,7 @@ impl<'a> LoweredCorner<'a> {
             self.arc_delays = delays;
         }
         self.drives = Vec::new();
+        self.rc_cache = Default::default();
         self.start_drives = FxHashMap::default();
         self.start_ccs_drives = FxHashMap::default();
         self.starts = StartRows::default();
@@ -561,6 +565,8 @@ impl<'a> LoweredCorner<'a> {
             arc_values: Vec::new(),
             arc_delays: Vec::new(),
             drives: Vec::new(),
+            rc_cache: Default::default(),
+            rc_evaluated: 0,
             start_drives: FxHashMap::default(),
             start_ccs_drives: FxHashMap::default(),
             slew_only_map,
@@ -609,7 +615,7 @@ impl<'a> LoweredCorner<'a> {
         lib: &TimingLib,
         max_bytes: u64,
     ) -> Result<(), Diag> {
-        rc::prepare(self, graph, view, wire, lib, max_bytes, true)
+        rc::prepare(self, graph, view, wire, lib, max_bytes, true, None)
     }
 
     /// [`Self::set_wire_model`] without the wire records of the extracted net arcs (their first
@@ -624,7 +630,7 @@ impl<'a> LoweredCorner<'a> {
         lib: &TimingLib,
         max_bytes: u64,
     ) -> Result<(), Diag> {
-        rc::prepare(self, graph, view, wire, lib, max_bytes, false)
+        rc::prepare(self, graph, view, wire, lib, max_bytes, false, None)
     }
 
     /// Borrows this lowered corner as a [`TimingProblem`] for `rusteda_compute::timing`.

@@ -7,6 +7,8 @@
 //! before reduction. Resistor loops are solved on the nodal conductance system (STA-REQ-0730);
 //! components without a resistive path to the driver join it (STA-REQ-0731).
 
+mod cache;
+pub use cache::ReductionCache;
 mod mesh;
 mod tree;
 
@@ -16,11 +18,12 @@ use super::wire::{DriverLoad, WireModel};
 use crate::engine::input::libview::TimingLib;
 use crate::engine::input::{NetTarget, NetlistView, NodeKind};
 use crate::engine::types::{An, DelaySlew, NetRow, NodeId, Tr};
+use rustc_hash::FxHashMap;
 use rusteda_core::diag::Diag;
 use rusteda_core::liberty::Direction;
 use rusteda_core::names::escape_segment;
 use rusteda_formats::spef as format;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// An extraction associated with one explicitly named library corner. Corners extracted from
 /// one source share its parsed extraction.
@@ -34,6 +37,7 @@ pub struct ParasiticInput {
     pub corner: String,
     data: std::sync::Mutex<Option<std::sync::Arc<format::Spef>>>,
     release_after_bind: bool,
+    pub(crate) cache: Option<std::sync::Arc<ReductionCache>>,
     estimated_state_bytes: u64,
     coupling_records: usize,
     couplings: Option<std::sync::Arc<SpefCouplings>>,
@@ -49,6 +53,7 @@ impl ParasiticInput {
             couplings: None,
             data: std::sync::Mutex::new(Some(data)),
             release_after_bind: false,
+            cache: None,
         }
     }
 
@@ -62,6 +67,13 @@ impl ParasiticInput {
             release_after_bind: true,
             ..Self::new(corner, data)
         }
+    }
+
+    /// Memoize validated tree reductions between incremental analyses.
+    #[must_use]
+    pub fn with_reduction_cache(mut self, cache: std::sync::Arc<ReductionCache>) -> Self {
+        self.cache = Some(cache);
+        self
     }
 
     /// Attach the inter-net relationships from the same raw extraction.
@@ -114,6 +126,7 @@ impl Clone for ParasiticInput {
             corner: self.corner.clone(),
             data: std::sync::Mutex::new(self.data()),
             release_after_bind: self.release_after_bind,
+            cache: self.cache.clone(),
             estimated_state_bytes: self.estimated_state_bytes,
             coupling_records: self.coupling_records,
             couplings: self.couplings.clone(),
@@ -265,6 +278,18 @@ impl Spef {
         max_state_bytes: u64,
         adjustments: Option<&CapAdjustments>,
     ) -> Result<Self, Diag> {
+        Self::bind_cached(source, view, lib, loads, max_state_bytes, adjustments, None)
+    }
+
+    pub(crate) fn bind_cached(
+        source: &format::Spef,
+        view: &NetlistView<'_>,
+        lib: &TimingLib,
+        loads: &NetLoadOverrides,
+        max_state_bytes: u64,
+        adjustments: Option<&CapAdjustments>,
+        cache: Option<&ReductionCache>,
+    ) -> Result<Self, Diag> {
         let estimate = source
             .estimated_state_bytes()
             .saturating_add(view.num_nodes() as u64 * 256)
@@ -284,7 +309,16 @@ impl Spef {
                 view.module_name()
             )));
         }
-        let mut nodes = BTreeMap::new();
+        // Cap cache memory independently of input churn. Binding always
+        // validates connectivity and computes the actual loaded caps.
+        let mut cache = cache.filter(|_| estimate <= max_state_bytes / 2).map(|c| {
+            c.0.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        if let Some(entries) = &mut cache {
+            entries.resize_with(source.nets.len(), || None);
+        }
+        let mut nodes = FxHashMap::with_capacity_and_hasher(view.num_nodes(), Default::default());
         for i in 0..view.num_nodes() {
             let node = NodeId(i as u32);
             if nodes
@@ -294,7 +328,7 @@ impl Spef {
                 return Err(error("ambiguous canonical connection name in netlist"));
             }
         }
-        let mut nets = BTreeMap::new();
+        let mut nets = FxHashMap::with_capacity_and_hasher(view.num_nets(), Default::default());
         for i in 0..view.num_nets() {
             let row = NetRow(i as u32);
             if let NetTarget::Net(rep) = view.resolve_net(row) {
@@ -319,14 +353,15 @@ impl Spef {
             bytes: max_state_bytes - estimate,
             work: max_state_bytes.saturating_mul(8),
         };
-        let mut annotated = BTreeSet::new();
+        let mut annotated = vec![false; view.num_nets()];
+        let mut seen = vec![false; view.num_nodes()];
         let pin_map = map_netlist_cell_pins(view.frozen(), lib);
-        for net in &source.nets {
+        for (i, net) in source.nets.iter().enumerate() {
             let name = canonical(&net.name, source, false);
             let row = *nets
                 .get(&name)
                 .ok_or_else(|| error(format!("SPEF net {} is absent from netlist", net.name)))?;
-            if !annotated.insert(row) {
+            if std::mem::replace(&mut annotated[row.index()], true) {
                 return Err(error(format!(
                     "duplicate extraction for aliased net {name}"
                 )));
@@ -353,7 +388,6 @@ impl Spef {
                 }
             }
             let mut connections = Vec::with_capacity(net.connections.len());
-            let mut connected = BTreeSet::new();
             let mut root = None;
             for conn in &net.connections {
                 let rc_name = net.nodes.name(conn.node as usize);
@@ -361,7 +395,7 @@ impl Spef {
                 let id = *nodes.get(&name).ok_or_else(|| {
                     error(format!("SPEF connection {rc_name} is absent from netlist"))
                 })?;
-                if !connected.insert(id) {
+                if std::mem::replace(&mut seen[id.index()], true) {
                     return Err(error(format!("duplicate physical connection {name}")));
                 }
                 if view.node_net(id) != NetTarget::Net(row) {
@@ -406,8 +440,10 @@ impl Spef {
                 }
                 connections.push((id, conn.node));
             }
-            let expected: BTreeSet<_> = drivers.iter().chain(view.loads(row)).copied().collect();
-            if connected != expected {
+            let loads_on_net = view.loads(row);
+            if connections.len() != drivers.len() + loads_on_net.len()
+                || !drivers.iter().chain(loads_on_net).all(|n| seen[n.index()])
+            {
                 return Err(error(format!("incomplete SPEF connections for net {name}")));
             }
             let root = root.ok_or_else(|| error(format!("SPEF driver absent for {name}")))?;
@@ -428,7 +464,13 @@ impl Spef {
                     }
                 }
             }
-            let reduced = tree::reduce(net, root, &caps, budget)?;
+            let reduced = cache::reduce(
+                net,
+                root,
+                caps,
+                budget,
+                cache.as_mut().map(|entries| &mut entries[i]),
+            )?;
             let topology = &mut result.topology;
             if reduced.loops > 0 {
                 topology.mesh_nets += 1;
@@ -495,7 +537,7 @@ impl Spef {
         for &net in view.canonical_nets() {
             if !view.drivers(net).is_empty()
                 && !view.loads(net).is_empty()
-                && !annotated.contains(&net)
+                && !annotated[net.index()]
             {
                 return Err(error(format!(
                     "missing SPEF annotation for {}",

@@ -298,7 +298,7 @@ fn loads_bitwise_eq(a: &[f64; 4], b: &[f64; 4]) -> bool {
         && a[3].to_bits() == b[3].to_bits()
 }
 
-fn start_row_bitwise_eq(
+pub(crate) fn start_row_bitwise_eq(
     old_starts: &StartRows,
     old_row: u32,
     new_starts: &StartRows,
@@ -317,7 +317,7 @@ fn start_row_bitwise_eq(
 }
 
 #[inline]
-fn slice_bitwise_eq(a: &[f64], b: &[f64]) -> bool {
+pub(crate) fn slice_bitwise_eq(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b.iter())
@@ -345,7 +345,15 @@ fn in_arcs_equivalent(
     for (offset, (oa, na)) in old_in.iter().zip(new_in.iter()).enumerate() {
         let ok = old_lowered.csr.in_ptr[old_pos] as usize + offset;
         let nk = new_lowered.csr.in_ptr[new_pos] as usize + offset;
-        if old_lowered.arc_values.get(ok) != new_lowered.arc_values.get(nk) {
+        if old_lowered
+            .arc_values
+            .get(ok)
+            .map(|a| (a.delay.map(f64::to_bits), a.slew.map(f64::to_bits)))
+            != new_lowered
+                .arc_values
+                .get(nk)
+                .map(|a| (a.delay.map(f64::to_bits), a.slew.map(f64::to_bits)))
+        {
             return false;
         }
         if old_lowered.wires.get(ok) != new_lowered.wires.get(nk) {
@@ -368,7 +376,7 @@ fn in_arcs_equivalent(
     true
 }
 
-fn tag_maps_eq(
+pub(crate) fn tag_maps_eq(
     old_csr: &LevelizedTimingCsr<'_>,
     old_map: u32,
     new_csr: &LevelizedTimingCsr<'_>,

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 RustSTA contributors
 
 //! Tag-independent f64 waveform preparation (STA-REQ-0723).
+pub(crate) mod reuse;
 use super::*;
 use crate::engine::delay::ccs::CcsDrive;
 use rusteda_compute::rc::{self, Pi};
@@ -65,7 +66,8 @@ fn wire_after_driver(
 
 /// The tag-independent RC values of every arc of `lowered` under `wire` (`STA-REQ-0723`), and,
 /// with `wire_records`, the first moment of every extracted net arc in its wire record.
-pub(super) fn prepare(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare(
     lowered: &mut LoweredCorner<'_>,
     graph: &TimingGraph,
     view: &NetlistView<'_>,
@@ -73,6 +75,7 @@ pub(super) fn prepare(
     lib: &TimingLib,
     max_bytes: u64,
     wire_records: bool,
+    prior: Option<reuse::Prior<'_>>,
 ) -> Result<(), Diag> {
     let extracted = wire.scope_name() == "spef_rc";
     if !extracted && !lib.has_mixed_thresholds() && lowered.derates.is_identity() {
@@ -153,16 +156,63 @@ pub(super) fn prepare(
     lowered.arc_values = Vec::new();
     lowered.wires = Vec::new();
     lowered.drives = Vec::new();
+    lowered.rc_cache = Default::default();
     let mut arc_values = vec![ArcValues::default(); arcs];
     // The arc values hold every delay and transition; the wire records only keep the first
     // moments for the callers that compare or report them.
     let mut wires = vec![WireRec::default(); if wire_records { arcs } else { 0 }];
     let shared: &LoweredCorner<'_> = lowered;
-    let drives = if sources_precede(shared) {
-        sweep_ready(shared, graph, view, wire, lib, &mut arc_values, &mut wires)?
+    let mut cache = reuse::Cache::default();
+    let ordered = sources_precede(shared);
+    // Library-dependent CCS aggressor and mixed-trip-point models require a
+    // fresh sweep. Back edges also invalidate the prefix dependency invariant.
+    let retain =
+        extracted && wire_records && ordered && !lib.has_mixed_thresholds() && !lib.has_ccs();
+    if retain {
+        // Charge the additional input snapshots, root indices and a
+        // conservative upper bound for the sparse output roots.
+        let snapshots = (n as u64)
+            .saturating_mul(112 + size_of::<[Option<DriveRoot>; 4]>() as u64)
+            .saturating_add(
+                (view.num_nets() as u64)
+                    .saturating_mul(size_of::<([Option<DriverLoad>; 4], bool)>() as u64),
+            );
+        if bytes.saturating_add(snapshots) > max_bytes {
+            return Err(Diag::error("T0023", "RC waveform cache budget exceeded"));
+        }
+        cache.save_inputs(graph, view, wire, lib);
+    }
+    let prior = prior.filter(|p| retain && p.compatible(shared, &cache, lib));
+    let mut evaluated = n;
+    let drives = if ordered && prior.is_none() {
+        sweep_ready(
+            shared,
+            graph,
+            view,
+            wire,
+            lib,
+            &mut arc_values,
+            &mut wires,
+            retain.then_some(&mut cache),
+        )?
     } else {
-        sweep_in_order(shared, graph, view, wire, lib, &mut arc_values, &mut wires)?
+        sweep_in_order(
+            shared,
+            graph,
+            view,
+            wire,
+            lib,
+            &mut arc_values,
+            &mut wires,
+            &mut cache,
+            prior,
+            &mut evaluated,
+        )?
     };
+    lowered.rc_evaluated = evaluated;
+    if retain {
+        lowered.rc_cache = cache;
+    }
     lowered.arc_values = arc_values;
     lowered.wires = wires;
     lowered.drives = drives;
@@ -201,7 +251,7 @@ impl Sources for Swept<'_> {
     fn wave(&self, src: usize, j: usize) -> (f64, Option<(f64, f64)>, Option<DriveRoot>) {
         let root = self
             .roots
-            .get(self.root_of[src] as usize)
+            .get(self.root_of.get(src).copied().unwrap_or(u32::MAX) as usize)
             .and_then(|r| r[j]);
         (self.slews[src][j], self.drives[src][j], root)
     }
@@ -229,6 +279,7 @@ impl Sources for [OnceLock<Wave>] {
 /// [`node_wave`] of every node in topological order, one at a time: the sweep when an arc reads a
 /// node that does not precede its destination. Returns the driver waveforms of the nodes, or the
 /// first error in that order.
+#[allow(clippy::too_many_arguments)]
 fn sweep_in_order(
     lowered: &LoweredCorner<'_>,
     graph: &TimingGraph,
@@ -237,41 +288,52 @@ fn sweep_in_order(
     lib: &TimingLib,
     arc_values: &mut [ArcValues],
     wires: &mut [WireRec],
+    cache: &mut reuse::Cache,
+    prior: Option<reuse::Prior<'_>>,
+    evaluated: &mut usize,
 ) -> Result<Vec<[Option<(f64, f64)>; 4]>, Diag> {
     let n = lowered.csr.nodes();
-    let in_ptr = &lowered.csr.in_ptr;
-    let mut slews = vec![[absent(0), absent(1), absent(0), absent(1)]; n];
-    // The driver resistance of the transition in `slews` (STA-REQ-0729).
+    cache.slews = vec![[absent(0), absent(1), absent(0), absent(1)]; n];
+    cache.root_of.reserve(n);
     let mut drives = vec![[None; 4]; n];
-    // The root crossings of the waveforms in `drives`, only while the waveforms are prepared:
-    // `root_of[v]` indexes `roots` for a node with any.
-    let mut root_of = vec![u32::MAX; n];
-    let mut roots: Vec<[Option<DriveRoot>; 4]> = Vec::new();
+    let mut unchanged = vec![false; n];
     for v in 0..n {
-        let (first, last) = (in_ptr[v] as usize, in_ptr[v + 1] as usize);
-        let record = wires.get_mut(first..last).unwrap_or_default();
+        let range = reuse::range(lowered, v);
+        let mapped = prior.and_then(|old| old.position(graph.order()[v]).map(|p| (old, p)));
+        if let Some((old, p)) = mapped
+            && old.clean(lowered, graph, cache, &unchanged, v, p)
+        {
+            let src = reuse::range(old.lowered, p);
+            arc_values[range.clone()].copy_from_slice(&old.lowered.arc_values[src.clone()]);
+            wires[range].copy_from_slice(&old.lowered.wires[src]);
+            cache.slews[v] = old.lowered.rc_cache.slews[p];
+            drives[v] = old.lowered.drives[p];
+            cache.push_root(old.lowered.rc_cache.root(p));
+            unchanged[v] = true;
+            *evaluated -= 1;
+            continue;
+        }
         let swept = Swept {
-            slews: &slews,
+            slews: &cache.slews,
             drives: &drives,
-            root_of: &root_of,
-            roots: &roots,
+            root_of: &cache.root_of,
+            roots: &cache.roots,
         };
         let root;
-        (slews[v], drives[v], root) = node_wave(
+        (cache.slews[v], drives[v], root) = node_wave(
             lowered,
             graph,
             view,
             wire,
             lib,
             v,
-            &mut arc_values[first..last],
-            record,
+            &mut arc_values[range.clone()],
+            wires.get_mut(range).unwrap_or_default(),
             &swept,
         )?;
-        if root.iter().any(Option::is_some) {
-            root_of[v] = roots.len() as u32;
-            roots.push(root);
-        }
+        cache.push_root(root);
+        unchanged[v] =
+            mapped.is_some_and(|(old, p)| old.same_wave(p, cache.slews[v], &drives[v], root));
     }
     Ok(drives)
 }
@@ -351,6 +413,7 @@ impl Ready<'_, '_> {
 /// barriers at which threads wait for the slowest node of a level. Returns the driver waveforms
 /// of the nodes, or the error of the failed node earliest in topological order: the error that
 /// the in-order sweep returns, since every node before it, and every source of it, succeeds.
+#[allow(clippy::too_many_arguments)]
 fn sweep_ready(
     lowered: &LoweredCorner<'_>,
     graph: &TimingGraph,
@@ -359,6 +422,7 @@ fn sweep_ready(
     lib: &TimingLib,
     arc_values: &mut [ArcValues],
     wires: &mut [WireRec],
+    mut cache: Option<&mut reuse::Cache>,
 ) -> Result<Vec<[Option<(f64, f64)>; 4]>, Diag> {
     let n = lowered.csr.nodes();
     let in_ptr = &lowered.csr.in_ptr;
@@ -369,7 +433,8 @@ fn sweep_ready(
         let count = (in_ptr[v + 1] - in_ptr[v]) as usize;
         let (value, rest) = std::mem::take(&mut values).split_at_mut(count);
         values = rest;
-        let (record, rest) = std::mem::take(&mut records).split_at_mut(count.min(records.len()));
+        let record_count = count.min(records.len());
+        let (record, rest) = std::mem::take(&mut records).split_at_mut(record_count);
         records = rest;
         rows.push(Mutex::new((value, record)));
     }
@@ -423,9 +488,12 @@ fn sweep_ready(
     Ok(waves
         .into_iter()
         .map(|w| {
-            w.into_inner()
-                .expect("every node finishes when none fails")
-                .drive
+            let wave = w.into_inner().expect("every node finishes when none fails");
+            if let Some(cache) = cache.as_deref_mut() {
+                cache.slews.push(wave.slew);
+                cache.push_root(wave.root.map_or([None; 4], |r| *r));
+            }
+            wave.drive
         })
         .collect())
 }

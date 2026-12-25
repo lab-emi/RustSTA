@@ -317,6 +317,22 @@ pub enum Propagation<'p> {
     },
 }
 
+/// Optional first-corner test for multi-corner timing transactions.
+pub struct CornerScreen<'a> {
+    /// Index in the original scenario list.
+    pub index: usize,
+    /// Applied exactly once, before preparing any other corner.
+    pub accept: &'a mut dyn FnMut(&CornerAnalysis, &PropagationRecord) -> bool,
+}
+
+impl std::fmt::Debug for CornerScreen<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CornerScreen")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What the forward propagation of each corner of an analysis did, in corner order
 /// (`STA-REQ-0601`).
 #[derive(Debug, Default)]
@@ -333,6 +349,16 @@ pub struct PropagationRecord {
     pub seeds: Vec<usize>,
     /// The node evaluations of the propagation.
     pub evaluated: Vec<u64>,
+}
+
+impl PropagationRecord {
+    fn append(&mut self, own: Self) {
+        self.lowered.extend(own.lowered);
+        self.required.extend(own.required);
+        self.changed.extend(own.changed);
+        self.seeds.extend(own.seeds);
+        self.evaluated.extend(own.evaluated);
+    }
 }
 
 /// Which lowered problems an analysis keeps in its [`PropagationRecord`].
@@ -594,6 +620,35 @@ impl<'a> EngineAnalysis<'a> {
         propagation: Propagation<'_>,
         keep_lowered: impl Into<KeepLowered>,
     ) -> Result<(Self, PropagationRecord), Vec<Diag>> {
+        Self::analyze_screened(
+            netlist,
+            corners,
+            timing_libs,
+            constraints,
+            options,
+            ctx,
+            propagation,
+            keep_lowered,
+            None,
+        )
+        .map(|out| out.expect("unscreened analysis is complete"))
+    }
+
+    /// Run one selected corner before scheduling the remaining corners, sharing
+    /// the graph, constraints and compiled tables. A veto returns no analysis.
+    /// Accepted results retain their original corner IDs and order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze_screened(
+        netlist: &'a FrozenNetlist<'a>,
+        corners: &[CornerLibs<'_>],
+        timing_libs: Option<Vec<Arc<TimingLib>>>,
+        constraints: CompiledConstraints,
+        options: &AnalysisOptions,
+        ctx: Ctx<'_>,
+        propagation: Propagation<'_>,
+        keep_lowered: impl Into<KeepLowered>,
+        screen: Option<CornerScreen<'_>>,
+    ) -> Result<Option<(Self, PropagationRecord)>, Vec<Diag>> {
         let keep_lowered = keep_lowered.into();
         if corners.is_empty() {
             return Err(vec![Diag::error(
@@ -668,28 +723,61 @@ impl<'a> EngineAnalysis<'a> {
                 options,
             ))
         };
-        let mut starts: Vec<Option<Result<CornerWires, Diag>>> =
-            if matches!(propagation, Propagation::Full) && !options.parasitics.is_empty() {
-                let clock = PhaseClock::start(ctx, "bind_parasitics");
-                let wired = if concurrent {
-                    use rayon::prelude::*;
-                    corners
-                        .par_iter()
-                        .zip(&timing_libs)
-                        .with_max_len(1)
-                        .map(wire)
-                        .collect()
-                } else {
-                    corners.iter().zip(&timing_libs).map(wire).collect()
-                };
-                for input in &options.parasitics {
-                    input.bound();
-                }
-                clock.finish();
-                wired
+        let primary = screen.as_ref().map(|s| s.index);
+        let mut screened = if let Some(screen) = screen {
+            let i = screen.index;
+            let cl = corners
+                .get(i)
+                .ok_or_else(|| vec![Diag::error("T0100", "invalid primary corner")])?;
+            let mut own = PropagationRecord::default();
+            let ca = analyze_one_corner(
+                CornerId(i as u32),
+                cl.name,
+                cl.libs,
+                Arc::clone(&timing_libs[i]),
+                &netview,
+                &graph,
+                &constant,
+                &constraints,
+                options,
+                ctx,
+                propagation,
+                keep_lowered,
+                None,
+                &mut own,
+            )
+            .map_err(|e| vec![e])?;
+            if !(screen.accept)(&ca, &own) {
+                return Ok(None);
+            }
+            Some((ca, own))
+        } else {
+            None
+        };
+        let mut starts: Vec<Option<Result<CornerWires, Diag>>> = if primary.is_none()
+            && matches!(propagation, Propagation::Full)
+            && !options.parasitics.is_empty()
+        {
+            let clock = PhaseClock::start(ctx, "bind_parasitics");
+            let wired = if concurrent {
+                use rayon::prelude::*;
+                corners
+                    .par_iter()
+                    .zip(&timing_libs)
+                    .with_max_len(1)
+                    .map(wire)
+                    .collect()
             } else {
-                corners.iter().map(|_| None).collect()
+                corners.iter().zip(&timing_libs).map(wire).collect()
             };
+            for input in &options.parasitics {
+                input.bound();
+            }
+            clock.finish();
+            wired
+        } else {
+            corners.iter().map(|_| None).collect()
+        };
         if concurrent {
             use rayon::prelude::*;
             // The propagation states of the corners that run at once fit the memory budget
@@ -713,9 +801,10 @@ impl<'a> EngineAnalysis<'a> {
                 .zip(timing_libs)
                 .zip(starts)
                 .enumerate()
+                .filter(|(i, _)| Some(*i) != primary)
                 .collect();
             let clock = PhaseClock::start(ctx, "concurrent_corners");
-            let done: Vec<Result<CornerRun, Diag>> = jobs
+            let mut done: Vec<Result<CornerRun, Diag>> = jobs
                 .into_par_iter()
                 .with_max_len(1)
                 .map(|(idx, ((cl, tlib), start))| {
@@ -757,6 +846,9 @@ impl<'a> EngineAnalysis<'a> {
                 })
                 .collect();
             clock.finish();
+            if let Some((idx, result)) = primary.zip(screened.take()) {
+                done.insert(idx, Ok(CornerRun::Analyzed(Box::new(result))));
+            }
             for (idx, result) in done.into_iter().enumerate() {
                 let (ca, own) = match result.map_err(|d| vec![d])? {
                     CornerRun::Analyzed(analyzed) => *analyzed,
@@ -785,16 +877,20 @@ impl<'a> EngineAnalysis<'a> {
                         (ca, own)
                     }
                 };
-                record.lowered.extend(own.lowered);
-                record.required.extend(own.required);
-                record.changed.extend(own.changed);
-                record.seeds.extend(own.seeds);
-                record.evaluated.extend(own.evaluated);
+                record.append(own);
                 all_diags.extend(ca.diags.iter().cloned());
                 corner_results.push(ca);
             }
         } else {
             for (idx, (cl, tlib)) in corners.iter().zip(timing_libs).enumerate() {
+                if Some(idx) == primary
+                    && let Some((ca, own)) = screened.take()
+                {
+                    record.append(own);
+                    all_diags.extend(ca.diags.iter().cloned());
+                    corner_results.push(ca);
+                    continue;
+                }
                 let cid = CornerId(idx as u32);
                 let ca = analyze_one_corner(
                     cid,
@@ -818,10 +914,10 @@ impl<'a> EngineAnalysis<'a> {
             }
         }
 
-        Ok((
+        Ok(Some((
             assemble_analysis(netview, graph, constraints, corner_results, all_diags),
             record,
-        ))
+        )))
     }
 
     /// Parses and compiles `sdc_text` (named `sdc_name`) against `netlist` and `corners`, then

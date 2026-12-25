@@ -37,6 +37,10 @@ fn lib() -> Library {
 }
 
 fn netlist() -> FrozenNetlist<'static> {
+    gates().freeze()
+}
+
+fn gates() -> GateNetlist {
     let mut g = GateNetlist::new("top").unwrap();
     let pins = [("A", PinDir::Input), ("Y", PinDir::Output)];
     let buf = g.add_cell_type("wt_buf_1", &pins).unwrap();
@@ -53,7 +57,7 @@ fn netlist() -> FrozenNetlist<'static> {
         g.connect(c, "A", Conn::Net(d)).unwrap();
         g.connect(c, "Y", Conn::Net(y)).unwrap();
     }
-    g.freeze()
+    g
 }
 
 /// The extraction of [`netlist`], its capacitances scaled by `cap` and its resistances by `res`.
@@ -508,4 +512,198 @@ fn table_only_analysis_tables_need_its_required_times() {
         100,
         Ctx::NONE,
     );
+}
+
+#[test]
+fn incremental_spef_waveforms_match_full_after_random_edits() {
+    use ruststa::engine::incr::{NodeMapping, PriorAnalysis, PriorCorner, session_node_keys};
+    use ruststa::engine::types::NodeId;
+    let libs = [lib()];
+    let corners = [CornerLibs::new("slow", &libs)];
+    let mut nl = gates();
+    let large = nl
+        .add_cell_type("wt_buf_2", &[("A", PinDir::Input), ("Y", PinDir::Output)])
+        .unwrap();
+    let small = nl.find_cell("wt_buf_1").unwrap();
+    let mut source = spef_text(1., 1.);
+    let mut rng = 0x5243_5354_u64;
+    let mut random = || {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (rng >> 32) as usize
+    };
+    let cache = Arc::new(ruststa::engine::delay::spef::ReductionCache::default());
+    let mut previous = None;
+    let (mut evaluated, mut forward, mut total) = (0, 0, 0);
+    for step in 0..=500 {
+        let i = random() % WIDTH;
+        let mut dirty = rustc_hash::FxHashSet::default();
+        if step % 2 == 1 {
+            let c = nl.find_instance(&format!("c{i}")).unwrap();
+            let cell = if nl.instance(c).unwrap().cell == small {
+                large
+            } else {
+                small
+            };
+            nl.swap_cell(c, cell).unwrap();
+            dirty.extend(
+                nl.instance(c)
+                    .unwrap()
+                    .connected
+                    .iter()
+                    .copied()
+                    .map(ruststa::engine::incr::SessionNodeKey::Pin),
+            );
+        } else {
+            // Moving one sink changes R, with no change in lumped load or
+            // netlist dirtiness. The old pi and moment must not be reused.
+            let (left, right) = (
+                format!("b{i}:Y c{i}:A "),
+                1. + (random() % 10000) as f64 / 1000.,
+            );
+            let start = source.find(&left).unwrap() + left.len();
+            let end = start + source[start..].find('\n').unwrap();
+            source.replace_range(start..end, &right.to_string());
+        }
+        let frozen = nl.freeze();
+        let options = AnalysisOptions {
+            parasitics: vec![Arc::new(ParasiticInput::new(
+                "slow",
+                Arc::new(spef::read(&source, spef::Limits::default()).unwrap()),
+            ))],
+            ..AnalysisOptions::default()
+        };
+        let run = |propagation, options: &AnalysisOptions| {
+            EngineAnalysis::analyze_with(
+                &frozen,
+                &corners,
+                None,
+                CompiledConstraints::from_sdc_str(SDC, "top.sdc", &frozen, &corners).unwrap(),
+                options,
+                Ctx::NONE,
+                propagation,
+                true,
+            )
+            .unwrap()
+        };
+        let keys = session_node_keys(&nl);
+        let (full, mut record) = run(Propagation::Full, &options);
+        let cached = AnalysisOptions {
+            parasitics: vec![Arc::new(
+                (*options.parasitics[0])
+                    .clone()
+                    .with_reduction_cache(Arc::clone(&cache)),
+            )],
+            ..options
+        };
+        let (mut result, next) = if let Some((graph, lowered, values, index)) = previous.take() {
+            let prior = PriorAnalysis {
+                graph: &graph,
+                corners: vec![PriorCorner {
+                    lowered: &lowered,
+                    node_values: &values,
+                }],
+            };
+            let mapping = NodeMapping::from_key_index(&index, graph.num_nodes(), &keys, &dirty);
+            let (inc, mut cone) = run(
+                Propagation::Cone {
+                    prior: &prior,
+                    mapping: &mapping,
+                },
+                &cached,
+            );
+            let a = &inc.corners[0];
+            let b = &full.corners[0];
+            let bits = |s: &[f64]| s.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&a.node_values.arr), bits(&b.node_values.arr));
+            assert_eq!(bits(&a.node_values.slew), bits(&b.node_values.slew));
+            assert_eq!(a.node_values.pred, b.node_values.pred);
+            let slacks = |c: &ruststa::engine::analysis::CornerAnalysis| {
+                c.endpoints
+                    .records
+                    .iter()
+                    .map(|r| (r.endpoint, r.slack.to_bits()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(slacks(a), slacks(b));
+            let new = cone.lowered.pop().unwrap();
+            let baseline = record.lowered.pop().unwrap();
+            assert_eq!(new.arc_values.len(), baseline.arc_values.len());
+            for (x, y) in new.arc_values.iter().zip(&baseline.arc_values) {
+                assert_eq!(x.delay.map(f64::to_bits), y.delay.map(f64::to_bits));
+                assert_eq!(x.slew.map(f64::to_bits), y.slew.map(f64::to_bits));
+            }
+            assert_eq!(new.wires.len(), baseline.wires.len());
+            for (x, y) in new.wires.iter().zip(&baseline.wires) {
+                assert_eq!(x.delay.map(f64::to_bits), y.delay.map(f64::to_bits));
+            }
+            assert!(new.wires.iter().any(|w| w.delay[0] > 0.0));
+            assert!(new.rc_evaluated > 0);
+            evaluated += new.rc_evaluated;
+            forward += cone.evaluated[0] as usize;
+            total += inc.graph.num_nodes();
+            (inc, new)
+        } else {
+            (full, record.lowered.pop().unwrap())
+        };
+        let index = keys
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| (k, NodeId(i as u32)))
+            .collect();
+        previous = Some((
+            result.graph,
+            next,
+            result.corners.remove(0).node_values,
+            index,
+        ));
+    }
+    assert_eq!((evaluated, forward, total), (2000, 2000, 60500));
+    assert!(evaluated * 100 <= total * 15 && forward * 100 <= total * 15);
+}
+
+#[test]
+fn screen_skips_invalid_secondary_and_retains_corner_order_on_accept() {
+    use ruststa::engine::analysis::CornerScreen;
+    let libs = [lib()];
+    let corners = [
+        CornerLibs::new("fast", &libs),
+        CornerLibs::new("slow", &libs),
+    ];
+    let frozen = netlist();
+    for accept in [false, true] {
+        let mut opts = options(1 << 30);
+        if !accept {
+            let mut bad = (*extraction(1., 1.)).clone();
+            bad.design = "wrong_design".into();
+            opts.parasitics[0] = Arc::new(ParasiticInput::new("fast", Arc::new(bad)));
+        }
+        let mut calls = 0;
+        let result = EngineAnalysis::analyze_screened(
+            &frozen,
+            &corners,
+            None,
+            CompiledConstraints::from_sdc_str(SDC, "top.sdc", &frozen, &corners).unwrap(),
+            &opts,
+            Ctx::NONE,
+            Propagation::Full,
+            true,
+            Some(CornerScreen {
+                index: 1,
+                accept: &mut |c, record| {
+                    assert_eq!(c.corner_name, "slow");
+                    assert_eq!(record.lowered.len(), 1);
+                    calls += 1;
+                    accept
+                },
+            }),
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(result.is_some(), accept);
+        if let Some((analysis, record)) = result {
+            assert_eq!(record.lowered.len(), 2);
+            assert_eq!(analysis.corners[0].corner_name, "fast");
+            assert_eq!(analysis.corners[1].corner_name, "slow");
+        }
+    }
 }

@@ -89,6 +89,8 @@ pub fn into_owned_lowered(lowered: LoweredCorner<'_>) -> LoweredCorner<'static> 
         arc_values: lowered.arc_values,
         arc_delays: lowered.arc_delays,
         drives: lowered.drives,
+        rc_evaluated: lowered.rc_evaluated,
+        rc_cache: lowered.rc_cache,
         start_drives: lowered.start_drives,
         start_ccs_drives: lowered.start_ccs_drives,
         slew_only_map: lowered.slew_only_map,
