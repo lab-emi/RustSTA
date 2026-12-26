@@ -808,3 +808,84 @@ fn cone_preparation_is_charged_the_budgets_of_the_whole_graph() {
     assert!(codes.contains(&Some("T0078".into())), "{codes:?}");
     assert!(codes.contains(&None), "{codes:?}");
 }
+
+// The early wire delay rounds away on addition to the launch arrival,
+// but subtracting it from a zero endpoint requirement preserves every bit.
+#[test]
+fn unchanged_arrival_does_not_hide_one_ulp_of_backward_delay() {
+    use ruststa::engine::incr::{NodeMapping, propagate_backward_all, propagate_backward_cone};
+    let session = TimingSession::new(
+        design(),
+        vec![lib().clone()],
+        "create_clock -name vclk -period 5\nset_input_delay -clock vclk 1 [get_ports a]\nset_output_delay -clock vclk 0 [get_ports y]\nset_input_transition 0.1 [get_ports a]\n",
+        AnalysisOptions {
+            parasitics: vec![Arc::new(ParasiticInput::new(
+                "default",
+                Arc::new(spef::read(&source(), spef::Limits::default()).unwrap()),
+            ))],
+            ..Default::default()
+        },
+    ).unwrap();
+    let state = session.state();
+    let graph = &state.graph;
+    let c = &state.corners[0];
+    let mut old = state.lowered[0].clone();
+    let output = graph.topo_rank(session.find_node("y").unwrap()) as usize;
+    let k = old.csr.in_ptr[output] as usize;
+    let driver = graph.order()[old.csr.in_arcs[k].src as usize];
+    let delay = 0.04747935210032476_f64;
+    let arrival = c.worst_arrival(driver, Tr::Rise, An::Early).unwrap().1;
+    assert_eq!(
+        (arrival + delay).to_bits(),
+        (arrival + delay.next_up()).to_bits()
+    );
+    old.arc_values[k].delay[0] = delay;
+    let mut new = old.clone();
+    new.arc_values[k].delay[0] = delay.next_up();
+    let full = |l: &_| {
+        propagate_backward_all(
+            graph,
+            l,
+            &c.propagated,
+            &c.node_values,
+            &c.endpoints.records,
+        )
+    };
+    let before = full(&old);
+    let expected = full(&new);
+    let nodes: Vec<_> = (0..graph.num_nodes())
+        .map(|i| Some(NodeId(i as u32)))
+        .collect();
+    let mapping = NodeMapping {
+        new_to_old: nodes.clone(),
+        old_to_new: nodes,
+        directly_dirty: vec![false; graph.num_nodes()],
+    };
+    let (actual, _, _, _) = propagate_backward_cone(
+        Some(graph),
+        Some(&old),
+        &c.node_values,
+        &before,
+        graph,
+        &new,
+        &c.propagated,
+        &c.node_values,
+        &[],
+        &c.endpoints.records,
+        &mapping,
+    );
+    assert!(
+        before
+            .node_req
+            .iter()
+            .zip(&expected.node_req)
+            .any(|(a, b)| a.to_bits().abs_diff(b.to_bits()) == 1)
+    );
+    assert!(
+        actual
+            .node_req
+            .iter()
+            .zip(&expected.node_req)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+}

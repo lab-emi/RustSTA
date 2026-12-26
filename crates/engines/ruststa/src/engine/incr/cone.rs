@@ -762,6 +762,20 @@ fn out_arcs_equivalent(
         ) {
             return false;
         }
+        // A re-bound RC arc can change by one bit without changing the
+        // rounded forward arrival (or winning it at all). The reverse
+        // subtraction still consumes that delay at the source. Compare
+        // the same records as eval_backward_pos, including wire fallback.
+        let delay_bits = |l: &LoweredCorner<'_>, k: u32| {
+            let k = k as usize;
+            (
+                l.arc_values.get(k).map(|a| a.delay.map(f64::to_bits)),
+                l.wires.get(k).map(|a| a.delay.map(f64::to_bits)),
+            )
+        };
+        if delay_bits(old_lowered, o_arc_k) != delay_bits(new_lowered, n_arc_k) {
+            return false;
+        }
         let oa: InArc = old_lowered.csr.in_arcs[o_arc_k as usize];
         let na: InArc = new_lowered.csr.in_arcs[n_arc_k as usize];
         let o_cls: &ArcClass = &old_lowered.luts.classes[oa.class as usize];
