@@ -8,6 +8,12 @@ use super::*;
 use crate::engine::prop::checks::{EndpointCheckKind, evaluate_selected_checks};
 use crate::engine::prop::endpoints::keep_worse;
 
+// Match the full solve's positive-zero seed even for an unloaded driver.
+// Iterator::sum starts at -0.0, which differs in the bitwise refresh check.
+fn weighted_fanout(loads: impl Iterator<Item = f64>) -> f64 {
+    loads.fold(0.0, |a, b| a + b)
+}
+
 impl Lane {
     pub(super) fn check_endpoints(
         &self,
@@ -204,10 +210,11 @@ impl Lane {
                     LimitKind::MaxFanout => {
                         let mut loads = nodes[v].outputs.clone();
                         loads.sort_unstable();
-                        let count = loads
-                            .into_iter()
-                            .map(|w| view.cp(&c.lib, w).map_or(0., |p| p.fanout_load))
-                            .sum();
+                        let count = weighted_fanout(
+                            loads
+                                .into_iter()
+                                .map(|w| view.cp(&c.lib, w).map_or(0., |p| p.fanout_load)),
+                        );
                         (count, None)
                     }
                     _ => unreachable!(),
@@ -252,5 +259,72 @@ impl Lane {
             c.limits.kinds[k].worst_slack = min;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LimitKind, weighted_fanout};
+    use crate::engine::analysis::{AnalysisOptions, EngineAnalysis};
+    use rusteda_core::netlist::PinDir;
+    use rusteda_formats::{liberty::read_text, verilog::netlist::read_structural};
+
+    #[test]
+    fn unloaded_driver_fanout_matches_full_solve_bitwise() {
+        let lib = read_text(
+            r#"library (test) {
+                time_unit : "1ns"; capacitive_load_unit (1, pf);
+                default_max_fanout : 4;
+                cell (BUF) {
+                    pin (A) { direction : input; fanout_load : 1.5; }
+                    pin (Y) { direction : output; function : "A";
+                        timing () { related_pin : "A"; timing_sense : positive_unate;
+                            cell_rise (scalar) { values ("0.1"); }
+                            cell_fall (scalar) { values ("0.1"); }
+                            rise_transition (scalar) { values ("0.1"); }
+                            fall_transition (scalar) { values ("0.1"); }
+                        }
+                    }
+                }
+            }"#,
+            "test.lib",
+        )
+        .unwrap();
+        let netlist = read_structural(
+            "module top(input a, output y);
+             wire spare, n;
+             BUF src(.A(a), .Y(n));
+             BUF unused(.A(n), .Y(spare));
+             BUF used(.A(n), .Y(y));
+             endmodule",
+            "top.v",
+            &|cell| {
+                (cell == "BUF")
+                    .then(|| vec![("A".into(), PinDir::Input), ("Y".into(), PinDir::Output)])
+            },
+        )
+        .unwrap()
+        .freeze();
+        let analysis =
+            EngineAnalysis::analyze_single_corner(&netlist, &[lib], "", &AnalysisOptions::ideal())
+                .unwrap();
+        let full = |pin: &str| {
+            analysis.corners[0]
+                .limits
+                .rows_of(LimitKind::MaxFanout)
+                .find(|r| analysis.netview.node_name_str(r.node) == pin)
+                .unwrap()
+                .value
+                .to_bits()
+        };
+        assert_eq!(full("unused/Y"), 0.0f64.to_bits());
+        assert_eq!(
+            weighted_fanout(std::iter::empty()).to_bits(),
+            full("unused/Y")
+        );
+        assert_eq!(
+            weighted_fanout([1.5, 1.5].into_iter()).to_bits(),
+            full("src/Y")
+        );
     }
 }
